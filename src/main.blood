@@ -212,13 +212,14 @@ priv fn import_mnemopi(dir: str) -> Imported needs { std.sys.Fs, std.sys.Env, st
     let done = Imported { rows: 0, stored: 0, duplicates: 0 }
     for (project, path) in sources {
         if !db_exists(path)? { continue }
+        let seen: Set<str> = Set.new()
         for table in ["working_memory", "episodic_memory"] {
             let rows = read_rows(path, "SELECT content, timestamp, session_id FROM $table")?
             for r in 0..rows.len() {
                 let stamp = text_cell(rows, r, 1)
                 let at = std.time.parse_rfc3339(stamp) catch { _ => fail Fault { message: "$path: bad timestamp $stamp" } }
                 let origin = Origin { project: project.clone(), kind: "turn", source: text_cell(rows, r, 2), created_at: at.ns / 1_000_000_000 }
-                let one = retain(db_path()?, engine, origin, text_cell(rows, r, 0))?
+                let one = retain(db_path()?, engine, origin, tidy_turns(text_cell(rows, r, 0), mut seen))?
                 done.rows += 1
                 done.stored += one.stored
                 done.duplicates += one.duplicates
@@ -226,6 +227,19 @@ priv fn import_mnemopi(dir: str) -> Imported needs { std.sys.Fs, std.sys.Env, st
         }
     }
     done
+}
+
+/// `text` with its role marks as speaker names, without the paragraphs already in `seen`:
+/// Mnemopi keeps the same conversation in overlapping rows.
+priv fn tidy_turns(text: str, mut seen: Set<str>) -> str {
+    let ended = text.replace("[user:end]", "").replace("[assistant:end]", "")
+    let kept: Vec<str> = []
+    for paragraph in ended.split("\n\n") {
+        let bare = paragraph.replace("[role: user]", "").replace("[role: assistant]", "").trim()
+        if bare.is_empty() || (!seen.insert(bare.clone()) && bare.len() >= MIN_CHUNK_BYTES) { continue }
+        kept.push(paragraph.replace("[role: user]\n", "User: ").replace("[role: assistant]\n", "Assistant: ").trim())
+    }
+    std.text.join(kept, "\n\n")
 }
 
 priv fn read_rows(path: str, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { Fault } {

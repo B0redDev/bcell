@@ -111,3 +111,24 @@ test "rows match by meaning or by word, and forgotten rows by neither" {
         assert show(path, far.ids[0])? is .Some(_)
     }
 }
+
+test "one shared word recalls a row only when the query has no other" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let _ = put(path, "demo", "La ricetta del falò dura dieci secondi.", 10)?
+        let far = axis_vec(20, 0.0)
+        assert rank(path, in_project("demo"), "ricetta torta mele", far)?.is_empty()
+        assert rank(path, in_project("demo"), "ricetta falò", far)?.len() == 1
+        assert rank(path, in_project("demo"), "la ricetta", far)?.len() == 1
+    }
+}
+
+test "imported conversations lose their marks and repeated paragraphs" {
+    let seen: Set<str> = Set.new()
+    let first = tidy_turns("[role: user]\nQuanto dura la cache del sito?\n[user:end]\n\n[role: assistant]\nDura dieci minuti, poi scade.\n[assistant:end]", mut seen)
+    assert first == "User: Quanto dura la cache del sito?\n\nAssistant: Dura dieci minuti, poi scade."
+    assert tidy_turns("Dura dieci minuti, poi scade.\n\nVai", mut seen) == "Vai"
+    assert tidy_turns("[role: user]\nVai\n[user:end]", mut seen) == "User: Vai"
+}

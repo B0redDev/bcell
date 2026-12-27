@@ -267,8 +267,11 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
         for r in rows { cosines.insert(r.id, r) }
 
         let lexical: Vec<Scored> = []
-        lexical_scores(mut store.db, query)?.for_each { id, value =>
-            if cosines.get_view(id) is .Some(r) { lexical.push(Scored { id, created_at: r.created_at, value }) }
+        let terms = query_terms(query)
+        // One word shared out of many says little: "ricetta della torta" and a crafting recipe.
+        let needed = std.num.min(terms.len(), 2)
+        lexical_scores(mut store.db, terms)?.for_each { id, found =>
+            if found.terms >= needed && cosines.get_view(id) is .Some(r) { lexical.push(Scored { id, created_at: r.created_at, value: found.bm25 }) }
         }
         rows.retain { r => r.value >= scope.min_cosine }
         let hits: Vec<Hit> = []
@@ -336,15 +339,22 @@ priv fn blob_dot(a: [f32], blob: [u8]) -> f32 {
     std.simd.f32x8.reduce_add(sum)
 }
 
+@derive(Copy)
+priv struct Lexical {
+    terms: u64
+    bm25: f64
+}
+
 /// Summed BM25 (higher is better) of every row holding at least one term of `query`.
-priv fn lexical_scores(mut db: bsqlite.Database, query: str) -> Map<i64, f64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let out: Map<i64, f64> = Map.new()
-    for term in query_terms(query) {
+priv fn lexical_scores(mut db: bsqlite.Database, terms: [str]) -> Map<i64, Lexical> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, Lexical> = Map.new()
+    for term in terms {
         let rows = db.query_params("SELECT rowid, bm25(mem_fts) FROM mem_fts WHERE mem_fts MATCH ?", [bsqlite.OwnedVal.text("\"$term\"")])?
         for r in 0..rows.len() {
             let id = int_cell(rows, r, 0)
             let .Some(cell) = rows.cell(r, 1) else { continue }
-            out.insert(id, (out.lookup(id) ?? 0.0) - (cell.as_f64() ?? 0.0))
+            let before = out.lookup(id) ?? Lexical { terms: 0, bm25: 0.0 }
+            out.insert(id, Lexical { terms: before.terms + 1, bm25: before.bm25 - (cell.as_f64() ?? 0.0) })
         }
     }
     out

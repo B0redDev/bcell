@@ -23,7 +23,7 @@ Two environment variables configure it; there is no configuration file:
 | Variable | Default | What it sets |
 |---|---|---|
 | `BCELL_HOME` | `~/.local/share/bcell` | Folder of the database and the model |
-| `BCELL_MIN_COSINE` | `0.84` | Lowest similarity a memory needs when it shares no word with the query |
+| `BCELL_MIN_COSINE` | `0.84` | Lowest similarity a memory needs when it shares fewer than two words with the query |
 
 ### omp
 
@@ -76,8 +76,8 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 - The model reads at most 512 tokens of a passage. Dense code can pass that within 1200 bytes; its tail then counts
   only for word search.
 - Recall compares the query with every memory in scope, which stays fast up to about 200,000 passages.
-- Memories with a cosine under 0.84 count as unrelated unless they share a word with the query. Common Italian and
-  English words, such as "della" or "with", don't count as shared.
+- Memories with a cosine under 0.84 count as unrelated unless they share two words with the query, or its only word.
+  Common Italian and English words, such as "della" or "with", don't count as shared.
 - Text is expected in Unicode NFC, the form keyboards and editors produce.
 
 ## Development
