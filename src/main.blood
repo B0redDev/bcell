@@ -211,7 +211,7 @@ priv fn median_ms(m: Model, ids: [u32]) -> f64 needs { std.tasks.Tasks } {
 }
 
 /// Imports the conversations of every bank under `dir`; a bank's name is its project.
-priv fn import_mnemopi(dir: str) -> Imported needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Fault } {
+priv fn import_mnemopi(dir: str) -> Imported needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     let banks = std.path.join(dir, "banks")
     let sources: Vec<(str, str)> = [("", std.path.join(dir, "mnemopi.db"))]
     if db_exists(banks)? {

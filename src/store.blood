@@ -17,6 +17,9 @@ pub const MIN_COSINE: f64 = 0.84
 priv const SIMILAR_COSINE: f64 = 0.86
 priv const MAX_SIMILAR: u64 = 3
 
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const KEPT_BACKUPS: u64 = 7
+
 /// Italian and English words that say nothing about the topic, each between spaces.
 priv const COMMON_WORDS: str = " ${COMMON_ITALIAN} ${COMMON_ENGLISH} "
 priv const COMMON_ITALIAN: str = "agli all alla alle allo anche ancora avere aveva che chi ciò come con cosa così cui dagli dai dal dall dalla dalle dallo degli dei del dell della delle dello deve devo dopo dove era erano essere fai fare fatto gli hai hanno lei loro lui mai mia mie miei mio molto negli nei nel nell nella nelle nello noi non nostra nostro ogni ora per perché però più poi prima può puoi qual quale quali quando quanti quanto quell quella quelle quelli quello quest questa queste questi questo qui sarà sei senza sia siamo sono sta stato sua sue sui sul sull sulla sulle sullo suo suoi tra tua tue tuo tuoi tutte tutti tutto una uno voi vuoi"
@@ -172,6 +175,32 @@ priv fn open_store(path: str, kind: std.sys.Fs.Lock.Kind) -> Store needs { std.s
     }
 }
 
+/// A writer, opened after the copy of the day is made.
+priv fn open_writer(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let existed = db_exists(path)?
+    let store = open_store(path, .Exclusive)?
+    errdefer close_store(move store)
+    if existed { back_up(path, std.time.format_date(std.time.civil_from_days(std.time.wall_ns() / DAY_NS)))? }
+    store
+}
+
+/// Copies the database to `backup/bcell-DAY.db` beside it, once per day, and keeps the last [[KEPT_BACKUPS]].
+priv fn back_up(path: str, day: str) needs { std.sys.Fs } fails { Fault } {
+    let dir = std.path.join(std.path.parent(path) ?? ".", "backup")
+    let copy = std.path.join(dir, "bcell-$day.db")
+    try {
+        if std.sys.Fs.exists(copy)? { return }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(copy, std.sys.Fs.read(path)?)?
+        let days = [e.name.clone() for e in std.sys.Fs.list(dir)? if is_daily_copy(e.name)]
+        days.sort()
+        for i in KEPT_BACKUPS..days.len() { std.sys.Fs.remove(std.path.join(dir, days[i - KEPT_BACKUPS]))? }
+    } catch { e => fail io_fault(e) }
+}
+
+/// Other files in the folder are the user's.
+priv fn is_daily_copy(name: str) -> bool { name.len() == "bcell-2026-01-31.db".len() && name.starts_with("bcell-2") && name.ends_with(".db") }
+
 priv fn close_store(move s: Store) needs { std.sys.Fs } {
     let Store { db, lock } = move s
     bsqlite.Database.close(move db)
@@ -179,7 +208,7 @@ priv fn close_store(move s: Store) needs { std.sys.Fs } {
 }
 
 /// Stores `text` as passages of `origin.project`, skipping the ones already there.
-pub fn retain(path: str, engine: Engine, origin: Origin, text: str) -> Retained needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+pub fn retain(path: str, engine: Engine, origin: Origin, text: str) -> Retained needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     let chunks = chunk_text(text)
     let known = drop_known(path, origin.project, mut chunks)?
     let vecs = [embed(engine, c, false) for c in chunks]
@@ -207,10 +236,10 @@ priv fn similar_facts(path: str, project: str, vec: [f32], new_ids: Vec<i64>) ->
     } catch { e => fail db_fault(e) }
 }
 
-priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]) -> Retained needs { std.sys.Fs } fails { Fault } {
+priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]) -> Retained needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let done = Retained { stored: 0, duplicates: 0, ids: [], similar: [] }
     if chunks.len() == 0 { return done }
-    let store = open_store(path, .Exclusive)?
+    let store = open_writer(path)?
     defer close_store(move store)
     try {
         store.db.transaction_immediate() { mut db =>
@@ -427,10 +456,10 @@ priv fn sort_best(mut rows: Vec<Scored>) {
 }
 
 /// Deletes the memories named by `ids` and returns how many existed.
-pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault } {
+pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     if !db_exists(path)? { return 0 }
     let deleted: u64 = 0
-    let store = open_store(path, .Exclusive)?
+    let store = open_writer(path)?
     defer close_store(move store)
     try {
         for id in ids {
@@ -442,10 +471,10 @@ pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault }
 }
 
 /// Gives the memories named by `ids` to `project` and returns how many changed; one whose text is already there stays.
-pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault } {
+pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     if !db_exists(path)? { return 0 }
     let moved: u64 = 0
-    let store = open_store(path, .Exclusive)?
+    let store = open_writer(path)?
     defer close_store(move store)
     try {
         store.db.transaction_immediate() { mut db =>

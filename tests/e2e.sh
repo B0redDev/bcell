@@ -64,6 +64,10 @@ expect "forget" "$(./bcell forget "$cat_id")" '{"deleted":1}'
 echo "ok   forgotten rows stay out of recall"
 ./bcell show "$cat_id" 2>/dev/null && fail "show" "a forgotten id exits 0"
 
+# The copy was made before the second write.
+cp "$BCELL_HOME"/backup/bcell-2*.db "$BCELL_HOME/bcell.db"
+expect "a restored backup works" "$(top --project demo "come si chiama il micio?") $(./bcell stats)" 'Pallina. {"memories":1'
+
 # Two first writers race to create the database.
 rm "$BCELL_HOME"/bcell.db*
 retain race "Prima memoria della gara di scrittura." >/dev/null &

@@ -25,6 +25,9 @@ Two environment variables configure it; there is no configuration file:
 | `BCELL_HOME` | `~/.local/share/bcell` | Folder of the database and the model |
 | `BCELL_MIN_COSINE` | `0.84` | Lowest similarity a memory needs when it shares fewer than two words with the query |
 
+The first write of each day copies the database to `backup/bcell-YYYY-MM-DD.db` in the same folder, and the last seven
+copies are kept. To go back to one, copy it over `bcell.db`.
+
 ### omp
 
 The extension recalls memories once per session, on the first prompt of at least three words, not counting common ones
