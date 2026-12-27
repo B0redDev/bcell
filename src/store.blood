@@ -1,0 +1,410 @@
+namespace bcell
+
+priv fn db_fault(e: bsqlite.Error) -> Fault { Fault { message: "database: $e" } }
+
+priv const CHUNK_BYTES: u64 = 1200
+priv const MIN_CHUNK_BYTES: u64 = 20
+priv const MAX_TERMS: u64 = 24
+priv const MIN_TERM_BYTES: u64 = 3
+/// Candidates each ranking contributes to the fusion.
+priv const CANDIDATES: u64 = 50
+priv const RANK_OFFSET: f64 = 60.0
+/// Cosine under which a passage is unrelated; e5 scores even unrelated texts around 0.75.
+pub const MIN_COSINE: f64 = 0.80
+
+// ponytail: text stored twice (table + FTS); external-content FTS if the file grows past 1 GB
+priv const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS memory (
+      id INTEGER PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
+      created_at INTEGER NOT NULL, hash BLOB NOT NULL UNIQUE, text TEXT NOT NULL, vec BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS memory_project ON memory(project);
+    CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
+    """
+
+/// Where a memory belongs and where it came from.
+pub struct Origin {
+    /// Empty for a memory every project sees.
+    pub project: str
+    /// `fact` or `turn`.
+    pub kind: str
+    pub source: str
+    /// Unix seconds.
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct Retained {
+    pub stored: u64
+    pub duplicates: u64
+    pub ids: Vec<i64>
+}
+
+@derive(std.Json)
+pub struct Hit {
+    pub id: i64
+    pub score: f64
+    pub cosine: f64
+    pub project: str
+    pub kind: str
+    pub source: str
+    pub created_at: i64
+    pub text: str
+}
+
+/// Which memories a recall may return.
+pub struct Scope {
+    pub project: str
+    pub all: bool
+    pub limit: u64
+    pub min_cosine: f64
+}
+
+/// Splits `text` at blank lines into passages of at most [[CHUNK_BYTES]].
+// ponytail: byte budget, the encoder truncates at 512 tokens; token-aware packing if code-heavy text loses its tail
+priv fn chunk_text(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let paragraph: str = ""
+    for line in text.lines() {
+        if line.trim_view().is_empty() {
+            push_paragraph(mut parts, paragraph)
+            paragraph = ""
+        } else {
+            if !paragraph.is_empty() { paragraph.push("\n") }
+            paragraph.push(line)
+        }
+    }
+    push_paragraph(mut parts, paragraph)
+
+    let out: Vec<str> = []
+    let open: str = ""
+    for part in move parts {
+        if open.is_empty() {
+            open = part
+        } else if open.len() + 2 + part.len() <= CHUNK_BYTES {
+            open.push("\n\n")
+            open.push(part)
+        } else {
+            out.push(std.mem.replace(mut open, part))
+        }
+    }
+    if !open.is_empty() { out.push(open) }
+    // A scrap beside real passages is noise; alone it is the whole memory.
+    if out.len() > 1 { out.retain { c => c.len() >= MIN_CHUNK_BYTES } }
+    out
+}
+
+priv fn push_paragraph(mut parts: Vec<str>, paragraph: str) {
+    let text: view str = paragraph.trim_view()
+    let at: u64 = 0
+    while text.len() - at > CHUNK_BYTES {
+        let limit = text.floor_char_boundary(at + CHUNK_BYTES)
+        let cut = limit
+        while cut > at && !is_space(text.byte(cut)) { cut -= 1 }
+        if cut == at { cut = limit }
+        parts.push(text[at..cut].trim())
+        at = cut
+        while is_space(text.byte(at)) { at += 1 }
+    }
+    if at < text.len() { parts.push(text[at..].clone()) }
+}
+
+@inline
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn chunk_hash(project: str, text: str) -> [u8; 32] {
+    let keyed = std.bytes.Bytes.with_capacity(project.len() + 1 + text.len())
+    keyed.push_str(project)
+    keyed.push_byte(0)
+    keyed.push_str(text)
+    std.hash.blake3(keyed)
+}
+
+/// Removes the chunks already stored in `project` and returns how many there were.
+priv fn drop_known(path: str, project: str, mut chunks: Vec<str>) -> u64 needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return 0 }
+    let before = chunks.len()
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let fresh: Vec<str> = []
+        for c in move std.mem.take(mut chunks) {
+            let hash = bsqlite.OwnedVal.blob(chunk_hash(project, c))
+            if store.db.query_params("SELECT 1 FROM memory WHERE hash = ?", [hash])?.is_empty() { fresh.push(c) }
+        }
+        chunks = fresh
+    } catch { e => fail db_fault(e) }
+    before - chunks.len()
+}
+
+priv fn db_exists(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.exists(path) catch { e => fail io_fault(e) }
+}
+
+/// A connection that holds the database's lock file.
+// bsqlite fails Busy while another process opens or closes the file, before a busy timeout can be set.
+priv linear struct Store {
+    db: bsqlite.Database
+    lock: std.sys.Fs.Lock
+}
+
+/// `.Shared` opens a reader, `.Exclusive` a writer that creates the file.
+priv fn open_store(path: str, kind: std.sys.Fs.Lock.Kind) -> Store needs { std.sys.Fs } fails { Fault } {
+    let lock = std.sys.Fs.lock_path(path, kind) catch { e => fail io_fault(e) }
+    let opened = try { if kind is .Exclusive { bsqlite.Database.open_rw_trusted(path)? } else { bsqlite.Database.open(path)? } }
+    match move opened {
+        .Ok(db) => Store { db: move db, lock: move lock }
+        .Err(e) => {
+            std.sys.Fs.Lock.release(move lock)
+            fail db_fault(e)
+        }
+    }
+}
+
+priv fn close_store(move s: Store) needs { std.sys.Fs } {
+    let Store { db, lock } = move s
+    bsqlite.Database.close(move db)
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Stores `text` as passages of `origin.project`, skipping the ones already there.
+pub fn retain(path: str, engine: Engine, origin: Origin, text: str) -> Retained needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let chunks = chunk_text(text)
+    let known = drop_known(path, origin.project, mut chunks)?
+    let vecs = [embed(engine, c, false) for c in chunks]
+    let done = insert_chunks(path, origin, chunks, vecs)?
+    done.duplicates += known
+    done
+}
+
+priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]) -> Retained needs { std.sys.Fs } fails { Fault } {
+    let done = Retained { stored: 0, duplicates: 0, ids: [] }
+    if chunks.len() == 0 { return done }
+    let store = open_store(path, .Exclusive)?
+    defer close_store(move store)
+    try {
+        store.db.transaction_immediate() { mut db =>
+            let _ = db.exec(SCHEMA)?
+            for i in 0..chunks.len() {
+                let changed = db.exec_params(
+                    "INSERT OR IGNORE INTO memory (project, kind, source, created_at, hash, text, vec) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        bsqlite.OwnedVal.text(origin.project)
+                        bsqlite.OwnedVal.text(origin.kind)
+                        bsqlite.OwnedVal.text(origin.source)
+                        .Int(origin.created_at)
+                        bsqlite.OwnedVal.blob(chunk_hash(origin.project, chunks[i]))
+                        bsqlite.OwnedVal.text(chunks[i])
+                        bsqlite.OwnedVal.blob(vec_bytes(vecs[i]))
+                    ],
+                )?
+                if changed == 1 {
+                    let id = db.last_insert_rowid()
+                    let _ = db.exec_params("INSERT INTO mem_fts (rowid, text) VALUES (?, ?)", [.Int(id), bsqlite.OwnedVal.text(chunks[i])])?
+                    done.ids.push(id)
+                    done.stored += 1
+                } else {
+                    done.duplicates += 1
+                }
+            }
+        }?
+    } catch { e => fail db_fault(e) }
+    done
+}
+
+priv fn vec_bytes(v: [f32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+
+/// Search terms of `query`: runs of letters, digits, `_` and non-ASCII, lowercased, once each.
+priv fn query_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = std.text.ascii_lower_str(query)
+    let bytes: [u8] = lower
+    let at: u64 = 0
+    while at < bytes.len() && out.len() < MAX_TERMS {
+        let end = at
+        while end < bytes.len() && is_term_byte(bytes[end]) { end += 1 }
+        if end - at >= MIN_TERM_BYTES {
+            let term: view str = lower[at..end]
+            if !out.contains(term) { out.push(term.to_owned()) }
+        }
+        at = end + 1
+    }
+    out
+}
+
+@inline
+priv fn is_term_byte(b: u8) -> bool { b >= 0x80 || b == '_' || std.text.is_ascii_alnum(b) }
+
+/// A row's place in one ranking.
+@derive(Copy)
+priv struct Scored {
+    id: i64
+    created_at: i64
+    value: f64
+}
+
+/// The memories closest to `query`, best first.
+pub fn recall(path: str, engine: Engine, scope: Scope, query: str) -> Vec<Hit> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if query.trim_view().is_empty() || !db_exists(path)? { return [] }
+    rank(path, scope, query, embed(engine, query, true))?
+}
+
+priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs { std.sys.Fs } fails { Fault } {
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let rows = scan_vectors(mut store.db, scope, vec)?
+        let cosines: Map<i64, Scored> = Map.with_capacity(rows.len())
+        for r in rows { cosines.insert(r.id, r) }
+
+        let lexical: Vec<Scored> = []
+        lexical_scores(mut store.db, query)?.for_each { id, value =>
+            if cosines.get_view(id) is .Some(r) { lexical.push(Scored { id, created_at: r.created_at, value }) }
+        }
+        rows.retain { r => r.value >= scope.min_cosine }
+        let hits: Vec<Hit> = []
+        for best in fuse([move lexical, move rows], scope.limit) {
+            let found = store.db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(best.id)])?
+            let .Some(dense) = cosines.get_view(best.id) else { continue }
+            if !found.is_empty() { hits.push(read_hit(found, best.id, best.value, dense.value)) }
+        }
+        hits
+    } catch { e => fail db_fault(e) }
+}
+
+priv fn read_hit(row: bsqlite.RowSet, id: i64, score: f64, cosine: f64) -> Hit {
+    Hit {
+        id
+        score
+        cosine
+        project: text_cell(row, 0, 0)
+        kind: text_cell(row, 0, 1)
+        source: text_cell(row, 0, 2)
+        created_at: int_cell(row, 0, 3)
+        text: text_cell(row, 0, 4)
+    }
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(cell) = rows.cell(row, column) else { return "" }
+    cell.as_str() ?? ""
+}
+
+priv fn int_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    let .Some(cell) = rows.cell(row, column) else { return 0 }
+    cell.as_i64() ?? 0
+}
+
+/// Every memory in scope with its cosine to `vec`.
+// ponytail: full scan through SQLite rows; flat mmap'd vector file or HNSW past ~200k chunks
+priv fn scan_vectors(mut db: bsqlite.Database, scope: Scope, vec: [f32]) -> Vec<Scored> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Scored> = []
+    let after: i64 = 0
+    // In pages, because bsqlite keeps at most 128 MB of rows per query.
+    loop {
+        let rows = db.query_params(
+            "SELECT id, created_at, vec FROM memory WHERE id > ?1 AND (?2 OR project = ?3 OR project = '') ORDER BY id LIMIT 8192",
+            [.Int(after), bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project)],
+        )?
+        for r in 0..rows.len() {
+            after = int_cell(rows, r, 0)
+            let .Some(cell) = rows.cell(r, 2) else { continue }
+            let .Some(blob) = cell.as_blob() else { continue }
+            out.push(Scored { id: after, created_at: int_cell(rows, r, 1), value: blob_dot(vec, blob).to_f64() })
+        }
+        if rows.len() < 8192 { break }
+    }
+    out
+}
+
+priv fn blob_dot(a: [f32], blob: [u8]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < a.len() {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load(blob, i * 4), sum)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// Summed BM25 (higher is better) of every row holding at least one term of `query`.
+priv fn lexical_scores(mut db: bsqlite.Database, query: str) -> Map<i64, f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, f64> = Map.new()
+    for term in query_terms(query) {
+        let rows = db.query_params("SELECT rowid, bm25(mem_fts) FROM mem_fts WHERE mem_fts MATCH ?", [bsqlite.OwnedVal.text("\"$term\"")])?
+        for r in 0..rows.len() {
+            let id = int_cell(rows, r, 0)
+            let .Some(cell) = rows.cell(r, 1) else { continue }
+            out.insert(id, (out.lookup(id) ?? 0.0) - (cell.as_f64() ?? 0.0))
+        }
+    }
+    out
+}
+
+/// Reciprocal rank fusion of `lists`; `value` of the result is the fused score.
+priv fn fuse(move lists: Vec<Vec<Scored>>, limit: u64) -> Vec<Scored> {
+    let fused: Map<i64, Scored> = Map.new()
+    for list in mut lists {
+        sort_best(mut list)
+        list.truncate(CANDIDATES)
+        for i in 0..list.len() {
+            let r = list[i]
+            let before = if fused.get_view(r.id) is .Some(f) { f.value } else { 0.0 }
+            fused.insert(r.id, Scored { value: before + 1.0 / (RANK_OFFSET + (i + 1).to_f64()), ..r })
+        }
+    }
+    let out = fused.values()
+    sort_best(mut out)
+    out.truncate(limit)
+    out
+}
+
+/// Highest value first, ties to the newer row.
+priv fn sort_best(mut rows: Vec<Scored>) {
+    rows.sort_by { a, b =>
+        if a.value > b.value { return .Less }
+        if a.value < b.value { return .Greater }
+        if a.created_at == b.created_at { b.id.cmp(a.id) } else { b.created_at.cmp(a.created_at) }
+    }
+}
+
+/// Deletes the memories named by `ids` and returns how many existed.
+pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return 0 }
+    let deleted: u64 = 0
+    let store = open_store(path, .Exclusive)?
+    defer close_store(move store)
+    try {
+        for id in ids {
+            deleted += store.db.exec_params("DELETE FROM memory WHERE id = ?", [.Int(id)])?.to_u64()
+            let _ = store.db.exec_params("DELETE FROM mem_fts WHERE rowid = ?", [.Int(id)])?
+        }
+    } catch { e => fail db_fault(e) }
+    deleted
+}
+
+pub fn show(path: str, id: i64) -> Option<Hit> needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return .None }
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let row = store.db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(id)])?
+        if row.is_empty() { .None } else { .Some(read_hit(row, id, 0.0, 0.0)) }
+    } catch { e => fail db_fault(e) }
+}
+
+/// Number of memories per project.
+pub fn count_projects(path: str) -> Map<str, u64> needs { std.sys.Fs } fails { Fault } {
+    let out: Map<str, u64> = Map.new()
+    if !db_exists(path)? { return out }
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let rows = store.db.query("SELECT project, count(*) FROM memory GROUP BY project ORDER BY project")?
+        for r in 0..rows.len() { out.insert(text_cell(rows, r, 0), int_cell(rows, r, 1).to_u64()) }
+    } catch { e => fail db_fault(e) }
+    out
+}

@@ -1,0 +1,107 @@
+namespace bcell
+
+/// A unit vector along `axis`, tilted towards the next axis by `tilt`.
+priv fn axis_vec(axis: u64, tilt: f32) -> Vec<f32> {
+    let v = Vec.filled<f32>(DIMS, 0.0)
+    v[axis] = std.f32.sqrt(1.0 - tilt * tilt)
+    v[axis + 1] = tilt
+    v
+}
+
+priv fn put(path: str, project: str, text: str, axis: u64) -> Retained needs { std.sys.Fs } fails { Fault } {
+    let origin = Origin { project: project.clone(), kind: "fact", source: "", created_at: 1000 }
+    insert_chunks(path, origin, [text.clone()], [axis_vec(axis, 0.0)])?
+}
+
+priv fn in_project(project: str) -> Scope { Scope { project: project.clone(), all: false, limit: 8, min_cosine: MIN_COSINE } }
+
+priv fn texts(hits: Vec<Hit>) -> Vec<str> { [h.text.clone() for h in hits] }
+
+test "empty text gives no chunk and a short memory is kept whole" {
+    assert chunk_text(" \n\n \t\n").is_empty()
+    assert chunk_text("  Mario ama il tè.\n") == ["Mario ama il tè."]
+}
+
+test "paragraphs pack up to the budget and scraps between passages are dropped" {
+    let long = "parola ".repeat(120)
+    let chunks = chunk_text("primo paragrafo\n\nsecondo paragrafo\n \n$long\n\n$long\n\nok")
+    assert chunks.len() == 2
+    assert chunks[0].starts_with("primo paragrafo\n\nsecondo paragrafo\n\nparola")
+    assert chunks[1].ends_with("parola\n\nok")
+}
+
+test "a word longer than the budget is cut on a character boundary" {
+    // 1 + 2 * 1000 bytes: byte 1200 falls inside an "è".
+    let word = "x${"è".repeat(1000)}"
+    let chunks = chunk_text(word)
+    assert chunks.len() == 2
+    assert chunks[0].len() == 1199
+    assert std.text.join(chunks, "") == word
+}
+
+test "a long paragraph is cut at whitespace without losing words" {
+    let text = "alfa beta gamma ".repeat(200).trim()
+    let chunks = chunk_text(text)
+    assert chunks.len() == 3
+    for c in chunks { assert c.len() <= CHUNK_BYTES }
+    assert std.text.join(chunks, " ") == text
+}
+
+test "query terms drop punctuation, short words and repeats" {
+    assert query_terms("l'università, src/main.blood #42") == ["università", "src", "main", "blood"]
+    assert query_terms("Cache CACHE snake_case a bb") == ["cache", "snake_case"]
+}
+
+priv fn row(id: i64, value: f64) -> Scored { Scored { id, created_at: id, value } }
+
+test "fusion rewards a row both rankings place high" {
+    let lexical: Vec<Scored> = [row(1, 9.0), row(2, 5.0)]
+    let dense: Vec<Scored> = [row(3, 0.95), row(2, 0.90)]
+    assert [r.id for r in fuse([lexical, dense], 8)] == [2, 3, 1]
+}
+
+test "the same text is stored once per project" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        assert put(path, "demo", "La cache scade dopo dieci minuti.", 0)?.stored == 1
+        let again = put(path, "demo", "La cache scade dopo dieci minuti.", 0)?
+        assert again.stored == 0 && again.duplicates == 1
+        assert put(path, "other", "La cache scade dopo dieci minuti.", 0)?.stored == 1
+        let chunks: Vec<str> = ["La cache scade dopo dieci minuti.", "Testo nuovo."]
+        assert drop_known(path, "demo", mut chunks)? == 1
+        assert chunks == ["Testo nuovo."]
+    }
+}
+
+test "a project sees its own rows and the global ones" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let _ = put(path, "demo", "segreto demo", 0)?
+        let _ = put(path, "other", "segreto other", 0)?
+        let _ = put(path, "", "segreto globale", 0)?
+        assert texts(rank(path, in_project("demo"), "segreto", axis_vec(0, 0.0))?) == ["segreto globale", "segreto demo"]
+        assert rank(path, Scope { all: true, ..in_project("") }, "segreto", axis_vec(0, 0.0))?.len() == 3
+    }
+}
+
+test "rows match by meaning or by word, and forgotten rows by neither" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let near = put(path, "demo", "Il gatto si chiama Pallina.", 0)?
+        let far = put(path, "demo", "L'Università è lontana.", 10)?
+        let by_meaning = rank(path, in_project("demo"), "micio 🙂🙂", axis_vec(0, 0.3))?
+        assert texts(by_meaning) == ["Il gatto si chiama Pallina."]
+        assert by_meaning[0].cosine > 0.95 && by_meaning[0].cosine < 0.96
+        assert texts(rank(path, in_project("demo"), "universita", axis_vec(20, 0.0))?) == ["L'Università è lontana."]
+        assert forget(path, [near.ids[0], 999])? == 1
+        assert rank(path, in_project("demo"), "gatto", axis_vec(0, 0.0))?.is_empty()
+        assert show(path, near.ids[0])? is .None
+        assert show(path, far.ids[0])? is .Some(_)
+    }
+}
