@@ -27,9 +27,9 @@ Two environment variables configure it; there is no configuration file:
 
 ### omp
 
-The extension recalls memories on the first prompt of a session, saves each finished turn, and adds the tools
-`bcell_recall`, `bcell_retain` and `bcell_forget`. A first prompt with fewer than three words, not counting common
-ones such as "della" or "with", recalls nothing:
+The extension recalls memories once per session, on the first prompt of at least three words, not counting common ones
+such as "della" or "with". It also saves each finished turn and adds the tools `bcell_recall`, `bcell_retain` and
+`bcell_forget`:
 
 ```sh
 ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
@@ -52,7 +52,7 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 | Command | What it does |
 |---|---|
 | `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. |
-| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. With `--min-words`, a query with fewer words, common ones aside, finds none. |
+| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
 | `forget ID...` | Deletes memories. |
 | `show ID` | Prints one memory. |
 | `stats` | Counts memories per project. |

@@ -22,7 +22,7 @@ priv enum Cli {
         @cli.Command(value_name: "P", help: "Search this project and the global memories") project: Option<str>
         @cli.Command(help: "Search every project") all: bool
         @cli.Command(default: "8", value_name: "N", help: "Most memories to print") limit: u64
-        @cli.Command(default: "0", value_name: "N", help: "Print none when QUERY has fewer words, common ones aside") min_words: u64
+        @cli.Command(default: "0", value_name: "N", help: "Print null when QUERY has fewer words, common ones aside") min_words: u64
         @cli.Command(positional: true, value_name: "QUERY", help: "Query; omitted or - reads standard input") query: Option<str>
     }
     @cli.Command(help: "Delete memories")
@@ -125,7 +125,7 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
         .Recall { project, all, limit, min_words, query } => {
             let input = text_or_stdin(query)?
-            if query_terms(input).len() < min_words { return "[]" }
+            if query_terms(input).len() < min_words { return "null" }
             let engine = Engine.open(model_dir()?)?
             defer Engine.close(move engine)
             let scope = Scope { project: project ?? "", all, limit, min_cosine: min_cosine()? }

@@ -92,11 +92,13 @@ ${lines.join('\n')}
 </memories>`
 }
 
-async function recall(prompt: string, cwd: string): Promise<Recalled | undefined> {
+// null: the prompt is too short to search with.
+async function recall(prompt: string, cwd: string): Promise<Recalled | null | undefined> {
   try {
     // One or two words match memories of any topic.
     const args = ['bcell', 'recall', '--project', await project(cwd), '--limit', '8', '--min-words', '3', '-']
-    const hits: Hit[] = JSON.parse(await run(args, prompt.slice(0, 2000), RECALL_TIMEOUT))
+    const hits: Hit[] | null = JSON.parse(await run(args, prompt.slice(0, 2000), RECALL_TIMEOUT))
+    if (!hits) return null
     if (hits.length > 0) return { message: { customType: RECALL, display: false, content: format(hits) } }
   } catch {
     // A prompt never waits for, or fails on, its memories.
@@ -119,7 +121,7 @@ function lastTurn(messages: Message[]) {
 const result = (text: string): ToolResult => ({ content: [{ type: 'text', text }] })
 
 // Shared by every session of the process.
-const firstPrompts = new Map<string, { prompt: string; recalled?: Promise<Recalled | undefined> }>()
+const lastRecalls = new Map<string, { prompt: string; recalled?: Promise<Recalled | null | undefined> }>()
 const sentTurns = new Set<number | bigint>()
 const pending = new Set<Promise<void>>()
 let warned = false
@@ -160,16 +162,19 @@ export default function (pi: Extensions) {
 
   pi.on('session_start', (_event, ctx) => {
     if (ctx.sessionManager.getBranch().some(entry => entry.customType === RECALL))
-      firstPrompts.set(ctx.sessionManager.getSessionId(), { prompt: '' })
+      lastRecalls.set(ctx.sessionManager.getSessionId(), { prompt: '' })
   })
 
   pi.on('before_agent_start', async (event, ctx) => {
     if (ctx.agent.kind !== 'main' || event.reason !== 'prompt') return
     const session = ctx.sessionManager.getSessionId()
-    const first = firstPrompts.get(session) ?? { prompt: event.prompt, recalled: recall(event.prompt, ctx.cwd) }
-    firstPrompts.set(session, first)
+    const last = lastRecalls.get(session)
     // omp may prepare the same prompt twice and keeps only the last answer.
-    if (first.prompt === event.prompt) return first.recalled
+    if (last?.prompt === event.prompt) return (await last.recalled) ?? undefined
+    if (last && (await last.recalled) !== null) return
+    const recalled = recall(event.prompt, ctx.cwd)
+    lastRecalls.set(session, { prompt: event.prompt, recalled })
+    return (await recalled) ?? undefined
   })
 
   pi.on('agent_end', (event, ctx) => {
