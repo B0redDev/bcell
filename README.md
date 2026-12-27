@@ -51,8 +51,8 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 
 | Command | What it does |
 |---|---|
-| `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. |
-| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
+| `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
+| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
 | `forget ID...` | Deletes memories. |
 | `show ID` | Prints one memory. |
 | `stats` | Counts memories per project. |

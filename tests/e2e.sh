@@ -38,6 +38,14 @@ expect "text on standard input" "$(echo "segreto" | ./bcell recall --project oth
 expect "--min-words skips a shorter query" "$(./bcell recall --project demo --min-words 3 "e il gatto Pallina?")" "null"
 expect "--min-words keeps a long enough query" "$(top --project demo --min-words 3 "il gatto Pallina di Mario")" "Pallina"
 
+old_id=$(retain facts "La soglia del coseno di bcell è 0,80." | json 'x["ids"][0]')
+retain facts "Il gatto di Mario si chiama Pallina." >/dev/null
+retain facts --kind turn "User: qual è la soglia del coseno di bcell? Assistant: la soglia è 0,80." >/dev/null
+new=$(retain facts "La soglia del coseno di bcell ora è 0,84.")
+[[ "$(json '[h["id"] for h in x["similar"]]' <<<"$new")" == "[$old_id]" ]] || fail "similar facts" "$new"
+echo "ok   a new fact names only the one it may replace"
+expect "facts come before turns" "$(./bcell recall --project facts "qual è la soglia del coseno di bcell?" | json '[h["kind"] for h in x][-1] + x[0]["kind"]')" "turnfact"
+
 expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")" '"stored":0,"duplicates":1'
 
 for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done

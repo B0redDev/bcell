@@ -12,6 +12,11 @@ priv const RANK_OFFSET: f64 = 60.0
 /// Cosine under which a passage is unrelated; e5 scores even unrelated texts up to about 0.83.
 pub const MIN_COSINE: f64 = 0.84
 
+/// Cosine from which two facts may be about the same thing. It cannot tell an update from a sibling
+/// ("Clot uses Blood" and "bcell uses Blood" score 0.98), so the caller decides what to forget.
+priv const SIMILAR_COSINE: f64 = 0.86
+priv const MAX_SIMILAR: u64 = 3
+
 /// Italian and English words that say nothing about the topic, each between spaces.
 priv const COMMON_WORDS: str = " ${COMMON_ITALIAN} ${COMMON_ENGLISH} "
 priv const COMMON_ITALIAN: str = "agli all alla alle allo anche ancora avere aveva che chi ciò come con cosa così cui dagli dai dal dall dalla dalle dallo degli dei del dell della delle dello deve devo dopo dove era erano essere fai fare fatto gli hai hanno lei loro lui mai mia mie miei mio molto negli nei nel nell nella nelle nello noi non nostra nostro ogni ora per perché però più poi prima può puoi qual quale quali quando quanti quanto quell quella quelle quelli quello quest questa queste questi questo qui sarà sei senza sia siamo sono sta stato sua sue sui sul sull sulla sulle sullo suo suoi tra tua tue tuo tuoi tutte tutti tutto una uno voi vuoi"
@@ -42,6 +47,8 @@ pub struct Retained {
     pub stored: u64
     pub duplicates: u64
     pub ids: Vec<i64>
+    /// Older facts the new one may replace.
+    pub similar: Vec<Hit>
 }
 
 @derive(std.Json)
@@ -178,11 +185,30 @@ pub fn retain(path: str, engine: Engine, origin: Origin, text: str) -> Retained 
     let vecs = [embed(engine, c, false) for c in chunks]
     let done = insert_chunks(path, origin, chunks, vecs)?
     done.duplicates += known
+    if origin.kind == "fact" && done.stored > 0 { done.similar = similar_facts(path, origin.project, vecs[0], done.ids)? }
     done
 }
 
+/// The facts `project` sees that are closest to `vec`, without the ones in `new_ids`.
+priv fn similar_facts(path: str, project: str, vec: [f32], new_ids: Vec<i64>) -> Vec<Hit> needs { std.sys.Fs } fails { Fault } {
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let scope = Scope { project: project.clone(), all: false, limit: MAX_SIMILAR, min_cosine: SIMILAR_COSINE }
+        let facts = scan_vectors(mut store.db, scope, vec)?
+        facts.retain { r => r.fact && r.value >= scope.min_cosine && !new_ids.contains(r.id) }
+        sort_best(mut facts)
+        facts.truncate(scope.limit)
+        let hits: Vec<Hit> = []
+        for r in facts {
+            if load_hit(mut store.db, r.id, 0.0, r.value)? is .Some(hit) { hits.push(hit) }
+        }
+        hits
+    } catch { e => fail db_fault(e) }
+}
+
 priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]) -> Retained needs { std.sys.Fs } fails { Fault } {
-    let done = Retained { stored: 0, duplicates: 0, ids: [] }
+    let done = Retained { stored: 0, duplicates: 0, ids: [], similar: [] }
     if chunks.len() == 0 { return done }
     let store = open_store(path, .Exclusive)?
     defer close_store(move store)
@@ -249,6 +275,7 @@ priv fn is_term_byte(b: u8) -> bool { b >= 0x80 || b == '_' || std.text.is_ascii
 priv struct Scored {
     id: i64
     created_at: i64
+    fact: bool
     value: f64
 }
 
@@ -271,21 +298,34 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
         // One word shared out of many says little: "ricetta della torta" and a crafting recipe.
         let needed = std.num.min(terms.len(), 2)
         lexical_scores(mut store.db, terms)?.for_each { id, found =>
-            if found.terms >= needed && cosines.get_view(id) is .Some(r) { lexical.push(Scored { id, created_at: r.created_at, value: found.bm25 }) }
+            if found.terms >= needed && cosines.lookup(id) is .Some(r) { lexical.push(Scored { value: found.bm25, ..r }) }
         }
         rows.retain { r => r.value >= scope.min_cosine }
         let hits: Vec<Hit> = []
-        for best in fuse([move lexical, move rows], scope.limit) {
-            let found = store.db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(best.id)])?
+        for best in facts_first(fuse([move lexical, move rows]), scope.limit) {
             let .Some(dense) = cosines.get_view(best.id) else { continue }
-            if !found.is_empty() { hits.push(read_hit(found, best.id, best.value, dense.value)) }
+            if load_hit(mut store.db, best.id, best.value, dense.value)? is .Some(hit) { hits.push(hit) }
         }
         hits
     } catch { e => fail db_fault(e) }
 }
 
-priv fn read_hit(row: bsqlite.RowSet, id: i64, score: f64, cosine: f64) -> Hit {
-    Hit {
+/// The first `limit` rows of `ranked`, led by facts that take at most half of them.
+priv fn facts_first(ranked: [Scored], limit: u64) -> Vec<Scored> {
+    let out: Vec<Scored> = [r for r in ranked if r.fact]
+    out.truncate((limit + 1) / 2)
+    let led = out.len()
+    for r in ranked {
+        if out.len() >= limit { break }
+        if !out[..led].any({ f => f.id == r.id }) { out.push(r) }
+    }
+    out
+}
+
+priv fn load_hit(mut db: bsqlite.Database, id: i64, score: f64, cosine: f64) -> Option<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(id)])?
+    if row.is_empty() { return .None }
+    .Some(Hit {
         id
         score
         cosine
@@ -294,7 +334,7 @@ priv fn read_hit(row: bsqlite.RowSet, id: i64, score: f64, cosine: f64) -> Hit {
         source: text_cell(row, 0, 2)
         created_at: int_cell(row, 0, 3)
         text: text_cell(row, 0, 4)
-    }
+    })
 }
 
 priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
@@ -315,14 +355,14 @@ priv fn scan_vectors(mut db: bsqlite.Database, scope: Scope, vec: [f32]) -> Vec<
     // In pages, because bsqlite keeps at most 128 MB of rows per query.
     loop {
         let rows = db.query_params(
-            "SELECT id, created_at, vec FROM memory WHERE id > ?1 AND (?2 OR project = ?3 OR project = '') ORDER BY id LIMIT 8192",
+            "SELECT id, created_at, vec, kind = 'fact' FROM memory WHERE id > ?1 AND (?2 OR project = ?3 OR project = '') ORDER BY id LIMIT 8192",
             [.Int(after), bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project)],
         )?
         for r in 0..rows.len() {
             after = int_cell(rows, r, 0)
             let .Some(cell) = rows.cell(r, 2) else { continue }
             let .Some(blob) = cell.as_blob() else { continue }
-            out.push(Scored { id: after, created_at: int_cell(rows, r, 1), value: blob_dot(vec, blob).to_f64() })
+            out.push(Scored { id: after, created_at: int_cell(rows, r, 1), fact: int_cell(rows, r, 3) == 1, value: blob_dot(vec, blob).to_f64() })
         }
         if rows.len() < 8192 { break }
     }
@@ -361,7 +401,7 @@ priv fn lexical_scores(mut db: bsqlite.Database, terms: [str]) -> Map<i64, Lexic
 }
 
 /// Reciprocal rank fusion of `lists`; `value` of the result is the fused score.
-priv fn fuse(move lists: Vec<Vec<Scored>>, limit: u64) -> Vec<Scored> {
+priv fn fuse(move lists: Vec<Vec<Scored>>) -> Vec<Scored> {
     let fused: Map<i64, Scored> = Map.new()
     for list in mut lists {
         sort_best(mut list)
@@ -374,7 +414,6 @@ priv fn fuse(move lists: Vec<Vec<Scored>>, limit: u64) -> Vec<Scored> {
     }
     let out = fused.values()
     sort_best(mut out)
-    out.truncate(limit)
     out
 }
 
@@ -407,8 +446,7 @@ pub fn show(path: str, id: i64) -> Option<Hit> needs { std.sys.Fs } fails { Faul
     let store = open_store(path, .Shared)?
     defer close_store(move store)
     try {
-        let row = store.db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(id)])?
-        if row.is_empty() { .None } else { .Some(read_hit(row, id, 0.0, 0.0)) }
+        load_hit(mut store.db, id, 0.0, 0.0)?
     } catch { e => fail db_fault(e) }
 }
 

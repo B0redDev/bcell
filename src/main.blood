@@ -278,7 +278,7 @@ priv fn tools() -> mcp.Catalog fails { mcp.Error } {
         )
         mcp.Tool.new(
             "retain",
-            "Store a durable fact (decision, preference, project context) in long-term memory.",
+            "Store one durable fact (a decision, a preference, a project detail) as a sentence that makes sense on its own. Returns similar older facts: forget the ones the new fact makes outdated.",
             mcp.Schema.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"string","description":"Omitted: every project sees it"}},"required":["text"]}"#)?,
         )
         mcp.Tool.new(

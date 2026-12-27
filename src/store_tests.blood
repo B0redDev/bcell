@@ -58,12 +58,38 @@ test "common Italian and English words are not searched" {
     assert query_terms("come sono questi").is_empty()
 }
 
-priv fn row(id: i64, value: f64) -> Scored { Scored { id, created_at: id, value } }
+priv fn row(id: i64, value: f64) -> Scored { Scored { id, created_at: id, fact: false, value } }
 
 test "fusion rewards a row both rankings place high" {
     let lexical: Vec<Scored> = [row(1, 9.0), row(2, 5.0)]
     let dense: Vec<Scored> = [row(3, 0.95), row(2, 0.90)]
-    assert [r.id for r in fuse([lexical, dense], 8)] == [2, 3, 1]
+    assert [r.id for r in fuse([lexical, dense])] == [2, 3, 1]
+}
+
+priv fn fact(id: i64) -> Scored { Scored { fact: true, ..row(id, 0.0) } }
+
+test "facts lead a recall and take at most half of it while turns remain" {
+    let ranked = [row(1, 0.0), fact(2), row(3, 0.0), fact(4), fact(5)]
+    assert [r.id for r in facts_first(ranked, 4)] == [2, 4, 1, 3]
+    assert [r.id for r in facts_first(ranked, 9)] == [2, 4, 5, 1, 3]
+    assert [r.id for r in facts_first([fact(2), fact(4), fact(5)], 3)] == [2, 4, 5]
+    assert facts_first(ranked, 0).is_empty()
+}
+
+test "a fact names the older facts it may replace, never turns or itself" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let old = put(path, "demo", "La soglia è 0,80.", 0)?
+        let _ = put(path, "demo", "Il gatto si chiama Pallina.", 10)?
+        let _ = put(path, "other", "La soglia altrove è 0,70.", 0)?
+        let turn = Origin { project: "demo", kind: "turn", source: "", created_at: 1000 }
+        let _ = insert_chunks(path, turn, ["User: la soglia è 0,80?"], [axis_vec(0, 0.0)])?
+        let new = put(path, "demo", "La soglia è 0,84.", 0)?
+        let similar = similar_facts(path, "demo", axis_vec(0, 0.1), new.ids)?
+        assert [h.id for h in similar] == old.ids
+    }
 }
 
 test "the same text is stored once per project" {
