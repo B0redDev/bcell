@@ -30,6 +30,12 @@ priv enum Cli {
         @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
         @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
     }
+    @cli.Command(help: "Give memories to another project")
+    Move {
+        @cli.Command(value_name: "P", help: "Project that gets them (default: every project)") project: Option<str>
+        @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
+        @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
+    }
     @cli.Command(help: "Print one memory")
     Show { @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64 }
     @cli.Command(help: "Count the memories of each project")
@@ -59,6 +65,9 @@ priv enum ModelCli {
 
 @derive(Copy, std.Json)
 priv struct Forgotten { deleted: u64 }
+
+@derive(Copy, std.Json)
+priv struct Moved { moved: u64 }
 
 @derive(std.Json)
 priv struct Stats {
@@ -135,6 +144,11 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             let ids: Vec<i64> = [id]
             ids.append_copy(more)
             std.json.encode(Forgotten { deleted: forget(db_path()?, ids)? })
+        }
+        .Move { project, id, more } => {
+            let ids: Vec<i64> = [id]
+            ids.append_copy(more)
+            std.json.encode(Moved { moved: reassign(db_path()?, project ?? "", ids)? })
         }
         .Show { id } => {
             let .Some(hit) = show(db_path()?, id)? else { fail Fault { message: "no memory $id" } }

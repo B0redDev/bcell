@@ -441,6 +441,25 @@ pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault }
     deleted
 }
 
+/// Gives the memories named by `ids` to `project` and returns how many changed; one whose text is already there stays.
+pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return 0 }
+    let moved: u64 = 0
+    let store = open_store(path, .Exclusive)?
+    defer close_store(move store)
+    try {
+        store.db.transaction_immediate() { mut db =>
+            for id in ids {
+                let row = db.query_params("SELECT text FROM memory WHERE id = ?1 AND project <> ?2", [.Int(id), bsqlite.OwnedVal.text(project)])?
+                if row.is_empty() { continue }
+                let hash = bsqlite.OwnedVal.blob(chunk_hash(project, text_cell(row, 0, 0)))
+                moved += db.exec_params("UPDATE OR IGNORE memory SET project = ?, hash = ? WHERE id = ?", [bsqlite.OwnedVal.text(project), hash, .Int(id)])?.to_u64()
+            }
+        }?
+    } catch { e => fail db_fault(e) }
+    moved
+}
+
 pub fn show(path: str, id: i64) -> Option<Hit> needs { std.sys.Fs } fails { Fault } {
     if !db_exists(path)? { return .None }
     let store = open_store(path, .Shared)?

@@ -48,6 +48,12 @@ expect "facts come before turns" "$(./bcell recall --project facts "qual è la s
 
 expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")" '"stored":0,"duplicates":1'
 
+segreto_id=$(./bcell recall --project other "segreto" | json 'x[0]["id"]')
+copy_id=$(retain other "Il gatto di Mario si chiama Pallina." | json 'x["ids"][0]')
+expect "move, except a text already there" "$(./bcell move --project demo "$segreto_id" "$copy_id" 999)" '{"moved":1}'
+expect "a moved memory is recalled in its new project" "$(./bcell recall --project demo "segreto")" "Segreto"
+expect "a moved memory keeps out copies" "$(retain demo "Segreto di un altro progetto.")" '"stored":0,"duplicates":1'
+
 for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done
 wait
 expect "concurrent writers" "$(./bcell stats)" '"busy":6'

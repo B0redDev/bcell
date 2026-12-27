@@ -35,7 +35,8 @@ such as "della" or "with". It also saves each finished turn and adds the tools `
 ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
 ```
 
-A project is the name of the git repository, shared by its worktrees, or of the folder outside git.
+A project is the name of the git repository, shared by its worktrees. In a folder that holds repositories, a turn
+belongs to the one its tool calls work on, and recall searches every project.
 
 ### Any MCP client
 
@@ -54,6 +55,7 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 | `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
 | `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
 | `forget ID...` | Deletes memories. |
+| `move [--project P] ID...` | Gives memories to another project, or to every project. |
 | `show ID` | Prints one memory. |
 | `stats` | Counts memories per project. |
 | `tokenize TEXT`, `embed [--query] TEXT` | Print token ids, or the 384 numbers of the vector. |
@@ -85,6 +87,7 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 ```sh
 blood test --skip-tag model   # no model needed
 blood test --tag model        # token ids and vectors against Hugging Face, from tests/golden.json
+bun test omp                  # which project a turn belongs to
 tests/e2e.sh                  # the built binary, command line and MCP
 ```
 

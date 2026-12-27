@@ -1,16 +1,25 @@
+import { existsSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+
 // The part of omp's extension API used here; omp provides the real one when it loads this file.
 interface Block {
   type: string
   text?: string
+  arguments?: unknown
 }
 interface Message {
   role: string
   content: string | Block[]
 }
+interface Entry {
+  customType?: string
+  message?: Message
+}
 interface Context {
   cwd: string
   agent: { kind: 'main' | 'sub' }
-  sessionManager: { getSessionId(): string; getBranch(): { customType?: string }[] }
+  sessionManager: { getSessionId(): string; getBranch(): Entry[] }
   ui: { notify(message: string, level: 'warning'): void }
 }
 interface ToolResult {
@@ -72,13 +81,47 @@ async function run(command: string[], input: string, timeout: number) {
 const baseName = (path: string) => path.split('/').pop()!.toLowerCase()
 
 // Every worktree of a repository shares the memories of its main checkout.
-async function project(cwd: string) {
+async function repository(cwd: string) {
   try {
     const gitDir = await run(['git', '-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], '', RECALL_TIMEOUT)
     return baseName(gitDir.slice(0, gitDir.lastIndexOf('/')))
   } catch {
-    return baseName(cwd)
+    return undefined
   }
+}
+
+/** The repository in `folder` that the tool calls name most, in the latest turn that works on one. */
+export function repositoryInUse(entries: Entry[], folder: string, repositories: string[]) {
+  const names = repositories.map(name => RegExp.escape(name)).join('|')
+  const parent = RegExp.escape(folder.split('/').pop()!)
+  // `…/folder/name`, `…/folder/worktrees/name`, or `name/…` relative to the folder.
+  const paths = new RegExp(`/${parent}/(?:worktrees/)?(${names})(?![\\w-])|(?<![\\w./~@-])(${names})/`, 'g')
+  const calls = new Map<string, number>()
+  let total = 0
+  for (const { message } of entries.toReversed()) {
+    if (message?.role === 'user') {
+      const [most] = [...calls].sort((a, b) => b[1] - a[1])
+      // Under a tenth of the calls it is a passing mention.
+      if (most && most[1] * 10 >= total) return most[0].toLowerCase()
+      calls.clear()
+      total = 0
+    }
+    if (message?.role !== 'assistant' || typeof message.content === 'string') continue
+    for (const block of message.content) {
+      if (block.type !== 'toolCall') continue
+      total++
+      const matches = JSON.stringify(block.arguments).replaceAll('\\n', ' ').matchAll(paths)
+      for (const name of new Set(Array.from(matches, match => match[1] ?? match[2]))) calls.set(name, (calls.get(name) ?? 0) + 1)
+    }
+  }
+}
+
+async function project(ctx: Context) {
+  const here = await repository(ctx.cwd)
+  if (here) return here
+  const repositories = (await readdir(ctx.cwd)).filter(name => existsSync(join(ctx.cwd, name, '.git')))
+  const used = repositories.length > 0 && repositoryInUse(ctx.sessionManager.getBranch(), ctx.cwd, repositories)
+  return used || baseName(ctx.cwd)
 }
 
 function format(hits: Hit[]) {
@@ -93,11 +136,17 @@ ${lines.join('\n')}
 </memories>`
 }
 
+// Outside a repository a session may be about any project.
+async function recallScope(cwd: string) {
+  const here = await repository(cwd)
+  return here ? ['--project', here] : ['--all']
+}
+
 // null: the prompt is too short to search with.
 async function recall(prompt: string, cwd: string): Promise<Recalled | null | undefined> {
   try {
     // One or two words match memories of any topic.
-    const args = ['bcell', 'recall', '--project', await project(cwd), '--limit', '5', '--min-words', '3', '-']
+    const args = ['bcell', 'recall', ...(await recallScope(cwd)), '--limit', '5', '--min-words', '3', '-']
     const hits: Hit[] | null = JSON.parse(await run(args, prompt.slice(0, 2000), RECALL_TIMEOUT))
     if (!hits) return null
     if (hits.length > 0) return { message: { customType: RECALL, display: false, content: format(hits) } }
@@ -137,7 +186,7 @@ export default function (pi: Extensions) {
       'Search long-term memory (bcell) for facts and past conversations; use before answering questions about earlier work or preferences.',
     parameters: z.object({ query: z.string(), limit: z.number().int().min(1).optional() }),
     async execute(_id, { query, limit = 8 }: { query: string; limit?: number }, _signal, _onUpdate, ctx) {
-      const args = ['bcell', 'recall', '--project', await project(ctx.cwd), '--limit', String(limit), '-']
+      const args = ['bcell', 'recall', ...(await recallScope(ctx.cwd)), '--limit', String(limit), '-']
       return result(await run(args, query, RETAIN_TIMEOUT))
     },
   })
@@ -146,9 +195,19 @@ export default function (pi: Extensions) {
     label: 'Retain memory',
     description:
       'Store one durable fact (a decision, a preference, a project detail) in long-term memory, as a sentence that makes sense on its own. Returns similar older facts: bcell_forget the ones the new fact makes outdated.',
-    parameters: z.object({ text: z.string(), scope: z.enum(['project', 'global']).optional() }),
-    async execute(_id, { text, scope }: { text: string; scope?: 'project' | 'global' }, _signal, _onUpdate, ctx) {
-      const owner = scope === 'global' ? [] : ['--project', await project(ctx.cwd)]
+    parameters: z.object({
+      text: z.string(),
+      scope: z.enum(['project', 'global']).optional(),
+      project: z.string().optional().describe('Repository name the fact is about; omitted: the one this session works on'),
+    }),
+    async execute(
+      _id,
+      { text, scope, project: about }: { text: string; scope?: 'project' | 'global'; project?: string },
+      _signal,
+      _onUpdate,
+      ctx,
+    ) {
+      const owner = scope === 'global' ? [] : ['--project', about?.toLowerCase() ?? (await project(ctx))]
       return result(await run(['bcell', 'retain', '--kind', 'fact', ...owner, '-'], text, RETAIN_TIMEOUT))
     },
   })
@@ -185,7 +244,7 @@ export default function (pi: Extensions) {
     if (!turn || sentTurns.has(Bun.hash(turn))) return
     sentTurns.add(Bun.hash(turn))
     const session = ctx.sessionManager.getSessionId()
-    const sent = project(ctx.cwd)
+    const sent = project(ctx)
       .then(name => {
         // Nobody waits for it: two threads leave the other cores to the user.
         const args = ['env', 'BLOOD_THREADS=2', 'bcell', 'retain', '--kind', 'turn', '--project', name, '--source', session, '-']
