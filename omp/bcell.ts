@@ -94,7 +94,8 @@ ${lines.join('\n')}
 
 async function recall(prompt: string, cwd: string): Promise<Recalled | undefined> {
   try {
-    const args = ['bcell', 'recall', '--project', await project(cwd), '--limit', '8', '-']
+    // One or two words match memories of any topic.
+    const args = ['bcell', 'recall', '--project', await project(cwd), '--limit', '8', '--min-words', '3', '-']
     const hits: Hit[] = JSON.parse(await run(args, prompt.slice(0, 2000), RECALL_TIMEOUT))
     if (hits.length > 0) return { message: { customType: RECALL, display: false, content: format(hits) } }
   } catch {

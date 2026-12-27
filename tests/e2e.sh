@@ -35,6 +35,9 @@ echo "ok   project isolation"
 expect "--all crosses projects" "$(./bcell recall --all "segreto")" "Segreto"
 expect "text on standard input" "$(echo "segreto" | ./bcell recall --project other -)" "Segreto"
 
+expect "--min-words skips a shorter query" "$(./bcell recall --project demo --min-words 3 "e il gatto Pallina?")" "[]"
+expect "--min-words keeps a long enough query" "$(top --project demo --min-words 3 "il gatto Pallina di Mario")" "Pallina"
+
 expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")" '"stored":0,"duplicates":1'
 
 for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done
