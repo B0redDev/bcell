@@ -1,0 +1,402 @@
+namespace bcell
+
+/// Length of an embedding, and of every hidden state.
+pub const DIMS: u64 = 384
+priv const WIDE: u64 = 1536
+priv const LAYERS: u64 = 12
+priv const HEADS: u64 = 12
+priv const HEAD_DIMS: u64 = 32
+priv const VOCAB: u64 = 250_037
+priv const NORM_EPS: f32 = 1.0e-12
+
+priv const GELU_LIMIT: f32 = 8.0
+priv const GELU_STEPS: f32 = 256.0
+priv const EXP_LIMIT: f32 = 20.0
+priv const EXP_STEPS: f32 = 512.0
+
+/// Byte offsets of one weight and its bias in the mapped file.
+@derive(Copy)
+priv struct Weights {
+    w: u64
+    b: u64
+}
+
+priv struct Layer {
+    query: Weights
+    key: Weights
+    value: Weights
+    attended: Weights
+    attended_norm: Weights
+    widen: Weights
+    narrow: Weights
+    norm: Weights
+}
+
+/// multilingual-e5-small: a 12-layer BERT, its weights read in place from `model.safetensors`.
+// ponytail: f32 weights and LUT activations; int8 weights (onnx/model_qint8_avx512_vnni.onnx) if 470 MB matters
+pub linear struct Model {
+    priv map: std.ReadMap
+    priv words: u64
+    priv positions: u64
+    priv types: u64
+    priv norm: Weights
+    priv layers: Vec<Layer>
+    priv gelu: Vec<f32>
+    priv exp: Vec<f32>
+}
+
+/// A tensor of the header: its first byte and shape (`cols` is 1 for a vector).
+@derive(Copy)
+priv struct Tensor {
+    is_f32: bool
+    at: u64
+    rows: u64
+    cols: u64
+}
+
+priv fn read_header(file: [u8]) -> Map<str, Tensor> fails { Fault } {
+    let size = if file.len() < 8 { 0 } else { std.bytes.load_u64_le(file, 0) }
+    if size == 0 || size > file.len() - 8 { fail Fault { message: "not a safetensors file" } }
+    let data = 8 + size
+    let out: Map<str, Tensor> = Map.new()
+    try {
+        let header = std.json.Cursor.new(file[8..data])
+        while header.next_field()? is .Some(field) {
+            let value = field.value
+            let .Some(dtype) = value.opt_str("dtype")? else { continue }
+            let shape = value.field("shape")?
+            let rows = shape.index(0)?.as_u64()?
+            let _ = shape.next_elem()?
+            let cols = if shape.next_elem()? is .Some(n) { n.as_u64()? } else { 1 }
+            let span = value.field("data_offsets")?
+            if span.index(1)?.as_u64()? > file.len() - data { fail Fault { message: "file is truncated" } }
+            out.insert(field.key_str()?, Tensor { is_f32: dtype == "F32", at: data + span.index(0)?.as_u64()?, rows, cols })
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail Fault { message: "unexpected header at byte $at" }
+        _ => ?
+    }
+    out
+}
+
+priv fn locate(tensors: Map<str, Tensor>, name: str, rows: u64, cols: u64) -> u64 fails { Fault } {
+    let .Some(t) = tensors.get_view(name) else { fail Fault { message: "$name is missing" } }
+    if !t.is_f32 || t.rows != rows || t.cols != cols {
+        fail Fault { message: "$name is not F32 [$rows, $cols]" }
+    }
+    t.at
+}
+
+/// The weight `[rows, cols]` and bias `[rows]` named `name`.
+priv fn locate_pair(tensors: Map<str, Tensor>, name: str, rows: u64, cols: u64) -> Weights fails { Fault } {
+    Weights { w: locate(tensors, "$name.weight", rows, cols)?, b: locate(tensors, "$name.bias", rows, 1)? }
+}
+
+pub fn Model.open(model_dir: str) -> Model needs { std.sys.Fs } fails { Fault } {
+    let path = std.path.join(model_dir, "model.safetensors")
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        _ => fail Fault { message: "$path missing: run scripts/fetch-model.sh" }
+    }
+    let layers: Vec<Layer> = Vec.with_capacity(LAYERS)
+    let found = try {
+        let t = read_header(map.view_of())?
+        for i in 0..LAYERS {
+            let at = "encoder.layer.$i"
+            layers.push(Layer {
+                query: locate_pair(t, "$at.attention.self.query", DIMS, DIMS)?
+                key: locate_pair(t, "$at.attention.self.key", DIMS, DIMS)?
+                value: locate_pair(t, "$at.attention.self.value", DIMS, DIMS)?
+                attended: locate_pair(t, "$at.attention.output.dense", DIMS, DIMS)?
+                attended_norm: locate_pair(t, "$at.attention.output.LayerNorm", DIMS, 1)?
+                widen: locate_pair(t, "$at.intermediate.dense", WIDE, DIMS)?
+                narrow: locate_pair(t, "$at.output.dense", DIMS, WIDE)?
+                norm: locate_pair(t, "$at.output.LayerNorm", DIMS, 1)?
+            })
+        }
+        (
+            locate(t, "embeddings.word_embeddings.weight", VOCAB, DIMS)?,
+            locate(t, "embeddings.position_embeddings.weight", MAX_TOKENS, DIMS)?,
+            locate(t, "embeddings.token_type_embeddings.weight", 2, DIMS)?,
+            locate_pair(t, "embeddings.LayerNorm", DIMS, 1)?,
+        )
+    }
+    match found {
+        .Ok((words, positions, types, norm)) => {
+            Model { map: move map, words, positions, types, norm, layers, gelu: gelu_table(), exp: exp_table() }
+        }
+        .Err(e) => {
+            close_map(move map)
+            fail Fault { message: "$path: ${e.message}" }
+        }
+    }
+}
+
+pub fn Model.close(move m: Model) {
+    let Model { map, .. } = move m
+    close_map(move map)
+}
+
+priv fn gelu_exact(x: f32) -> f32 { 0.5 * x * (1.0 + std.f32.erf(x * 0.707_106_77)) }
+
+priv fn gelu_table() -> Vec<f32> {
+    let n = (2.0 * GELU_LIMIT * GELU_STEPS).to_u64() + 2
+    [gelu_exact(i.to_f32() / GELU_STEPS - GELU_LIMIT) for i in 0..n]
+}
+
+priv fn exp_table() -> Vec<f32> {
+    let n = (EXP_LIMIT * EXP_STEPS).to_u64() + 2
+    [std.f32.exp(i.to_f32() / EXP_STEPS - EXP_LIMIT) for i in 0..n]
+}
+
+@inline
+priv fn interpolate(table: [f32], at: f32) -> f32 {
+    let i = at.to_u32().to_u64()
+    let low = table[i]
+    low + (table[i + 1] - low) * (at - i.to_f32())
+}
+
+@inline
+priv fn gelu(table: [f32], x: f32) -> f32 {
+    if x < -GELU_LIMIT { 0.0 } else if x > GELU_LIMIT { x } else { interpolate(table, (x + GELU_LIMIT) * GELU_STEPS) }
+}
+
+/// `e^x` for `x <= 0`.
+@inline
+priv fn exp_neg(table: [f32], x: f32) -> f32 {
+    if x < -EXP_LIMIT { 0.0 } else { interpolate(table, (x + EXP_LIMIT) * EXP_STEPS) }
+}
+
+@inline
+priv fn load_f32(file: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(file, at)) }
+
+/// Rows given to one task: a multiple of four, about a sixteenth of the total.
+priv fn block_rows(rows: u64) -> u64 { 4 * ((rows + 63) / 64) }
+
+/// `y = x W^T + b` for `x` of `[T, n_in]` and `y` of `[T, n_out]`.
+priv fn linear_map(file: [u8], at: Weights, x: [f32], n_in: u64, n_out: u64, mut y: [f32]) needs { std.tasks.Tasks } {
+    let block = block_rows(y.len() / n_out)
+    std.tasks.par_for_chunks_mut(mut y, block * n_out) { i, mut part =>
+        linear_block(file, at, x[i * block * n_in..], n_in, n_out, mut part)
+    }
+}
+
+/// One task's rows. Weight rows are the outer loop, so each is read from memory once per task.
+priv fn linear_block(file: [u8], at: Weights, x: [f32], n_in: u64, n_out: u64, mut y: [f32]) {
+    let rows = y.len() / n_out
+    for j in 0..n_out {
+        let w = file[at.w + j * n_in * 4..at.w + (j + 1) * n_in * 4]
+        let bias = load_f32(file, at.b + j * 4)
+        let r: u64 = 0
+        while r + 4 <= rows {
+            let x0 = x[r * n_in..(r + 1) * n_in]
+            let x1 = x[(r + 1) * n_in..(r + 2) * n_in]
+            let x2 = x[(r + 2) * n_in..(r + 3) * n_in]
+            let x3 = x[(r + 3) * n_in..(r + 4) * n_in]
+            let a0 = std.simd.f32x8.splat(0.0)
+            let a1 = a0
+            let a2 = a0
+            let a3 = a0
+            let k: u64 = 0
+            while k < n_in {
+                let v = std.simd.f32x8.load(w, k * 4)
+                a0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(x0, k), a0)
+                a1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(x1, k), a1)
+                a2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(x2, k), a2)
+                a3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(x3, k), a3)
+                k += 8
+            }
+            y[r * n_out + j] = std.simd.f32x8.reduce_add(a0) + bias
+            y[(r + 1) * n_out + j] = std.simd.f32x8.reduce_add(a1) + bias
+            y[(r + 2) * n_out + j] = std.simd.f32x8.reduce_add(a2) + bias
+            y[(r + 3) * n_out + j] = std.simd.f32x8.reduce_add(a3) + bias
+            r += 4
+        }
+        while r < rows {
+            let x0 = x[r * n_in..(r + 1) * n_in]
+            let a0 = std.simd.f32x8.splat(0.0)
+            let k: u64 = 0
+            while k < n_in {
+                a0 = std.simd.f32x8.fma(std.simd.f32x8.load(w, k * 4), std.simd.f32x8.load_slice(x0, k), a0)
+                k += 8
+            }
+            y[r * n_out + j] = std.simd.f32x8.reduce_add(a0) + bias
+            r += 1
+        }
+    }
+}
+
+/// Turns `row` into probabilities.
+priv fn softmax(exp: [f32], mut row: [f32]) {
+    let top = std.f32.NEG_INFINITY
+    for s in row { top = std.f32.max(top, s) }
+    let sum: f32 = 0.0
+    for s in mut row {
+        s = exp_neg(exp, s - top)
+        sum += s
+    }
+    for s in mut row { s = s / sum }
+}
+
+/// `x = LayerNorm(x)` for one row; its length is a multiple of 8.
+priv fn layer_norm(file: [u8], at: Weights, mut x: [f32]) {
+    let n = x.len()
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        sum = std.simd.f32x8.add(sum, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / n.to_f32())
+    let squares = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < n {
+        let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), mean)
+        squares = std.simd.f32x8.fma(d, d, squares)
+        i += 8
+    }
+    let variance = std.simd.f32x8.reduce_add(squares) / n.to_f32()
+    let scale = std.simd.f32x8.splat(1.0 / std.f32.sqrt(variance + NORM_EPS))
+    i = 0
+    while i < n {
+        let d = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), mean), scale)
+        let y = std.simd.f32x8.fma(d, std.simd.f32x8.load(file, at.w + i * 4), std.simd.f32x8.load(file, at.b + i * 4))
+        std.simd.f32x8.store_slice(y, mut x, i)
+        i += 8
+    }
+}
+
+/// `x = LayerNorm(x + y)`, row by row.
+priv fn add_norm(file: [u8], at: Weights, y: [f32], mut x: [f32]) {
+    for i in 0..x.len() { x[i] += y[i] }
+    for t in 0..x.len() / DIMS { layer_norm(file, at, mut x[t * DIMS..(t + 1) * DIMS]) }
+}
+
+/// Multi-head self-attention: `out[i] = sum_j softmax(q_i . k_j / sqrt(32))_j v_j`, per head.
+priv fn attend(exp: [f32], q: [f32], k: [f32], v: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let tokens = out.len() / DIMS
+    let block = block_rows(tokens)
+    std.tasks.par_for_chunks_mut(mut out, block * DIMS) { b, mut part =>
+        let row = Vec.filled<f32>(tokens, 0.0)
+        for r in 0..part.len() / DIMS {
+            for h in 0..HEADS {
+                let at = h * HEAD_DIMS
+                let query = (b * block + r) * DIMS + at
+                attend_scores(q[query..query + HEAD_DIMS], k, at, mut row)
+                softmax(exp, mut row)
+                attend_mix(row, v, at, mut part[r * DIMS + at..r * DIMS + at + HEAD_DIMS])
+            }
+        }
+    }
+}
+
+priv fn attend_scores(q: [f32], k: [f32], at: u64, mut row: [f32]) {
+    let q0 = std.simd.f32x8.load_slice(q, 0)
+    let q1 = std.simd.f32x8.load_slice(q, 8)
+    let q2 = std.simd.f32x8.load_slice(q, 16)
+    let q3 = std.simd.f32x8.load_slice(q, 24)
+    for j in 0..row.len() {
+        let key = j * DIMS + at
+        let a = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k, key))
+        let b = std.simd.f32x8.mul(q1, std.simd.f32x8.load_slice(k, key + 8))
+        a = std.simd.f32x8.fma(q2, std.simd.f32x8.load_slice(k, key + 16), a)
+        b = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(k, key + 24), b)
+        row[j] = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a, b)) * 0.176_776_7
+    }
+}
+
+priv fn attend_mix(row: [f32], v: [f32], at: u64, mut out: [f32]) {
+    let a0 = std.simd.f32x8.splat(0.0)
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    for j in 0..row.len() {
+        let p = std.simd.f32x8.splat(row[j])
+        let value = j * DIMS + at
+        a0 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, value), a0)
+        a1 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, value + 8), a1)
+        a2 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, value + 16), a2)
+        a3 = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v, value + 24), a3)
+    }
+    std.simd.f32x8.store_slice(a0, mut out, 0)
+    std.simd.f32x8.store_slice(a1, mut out, 8)
+    std.simd.f32x8.store_slice(a2, mut out, 16)
+    std.simd.f32x8.store_slice(a3, mut out, 24)
+}
+
+/// The model with its tokenizer.
+pub linear struct Engine {
+    priv model: Model
+    priv tok: Tokenizer
+}
+
+pub fn Engine.open(model_dir: str) -> Engine needs { std.sys.Fs } fails { Fault } {
+    let tok = Tokenizer.open(model_dir)?
+    errdefer Tokenizer.close(move tok)
+    let model = Model.open(model_dir)?
+    Engine { model: move model, tok: move tok }
+}
+
+pub fn Engine.close(move e: Engine) {
+    let Engine { model, tok } = move e
+    Model.close(move model)
+    Tokenizer.close(move tok)
+}
+
+/// The unit vector of `text`: a question when `is_query`, otherwise a stored passage.
+pub fn embed(e: Engine, text: str, is_query: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let prefix = if is_query { "query: " } else { "passage: " }
+    embed_tokens(e.model, e.tok.encode("$prefix${text.trim_view()}"))
+}
+
+priv fn embed_tokens(m: Model, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let file = m.map.view_of()
+    let tokens = ids.len()
+    let x: Vec<f32> = Vec.with_capacity(tokens * DIMS)
+    for t in 0..tokens {
+        let word = m.words + ids[t].to_u64() * DIMS * 4
+        let position = m.positions + t * DIMS * 4
+        for d in 0..DIMS {
+            x.push(load_f32(file, word + d * 4) + load_f32(file, position + d * 4) + load_f32(file, m.types + d * 4))
+        }
+    }
+    for t in 0..tokens { layer_norm(file, m.norm, mut x.slice_mut(t * DIMS, (t + 1) * DIMS)) }
+
+    let q = Vec.filled<f32>(tokens * DIMS, 0.0)
+    let k = Vec.filled<f32>(tokens * DIMS, 0.0)
+    let v = Vec.filled<f32>(tokens * DIMS, 0.0)
+    let y = Vec.filled<f32>(tokens * DIMS, 0.0)
+    let wide = Vec.filled<f32>(tokens * WIDE, 0.0)
+    for layer in m.layers {
+        linear_map(file, layer.query, x, DIMS, DIMS, mut q)
+        linear_map(file, layer.key, x, DIMS, DIMS, mut k)
+        linear_map(file, layer.value, x, DIMS, DIMS, mut v)
+        attend(m.exp, q, k, v, mut y)
+        linear_map(file, layer.attended, y, DIMS, DIMS, mut q)
+        add_norm(file, layer.attended_norm, q, mut x)
+        linear_map(file, layer.widen, x, DIMS, WIDE, mut wide)
+        std.tasks.par_for_chunks_mut(mut wide, block_rows(tokens) * WIDE) { _, mut part =>
+            for e in mut part { e = gelu(m.gelu, e) }
+        }
+        linear_map(file, layer.narrow, wide, WIDE, DIMS, mut y)
+        add_norm(file, layer.norm, y, mut x)
+    }
+
+    let out = Vec.filled<f32>(DIMS, 0.0)
+    for t in 0..tokens {
+        for d in 0..DIMS { out[d] += x[t * DIMS + d] }
+    }
+    let norm = std.f32.sqrt(dot(out, out))
+    for e in mut out { e = e / norm }
+    out
+}
+
+/// Dot product of two vectors whose length is a multiple of 8.
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < a.len() {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), sum)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
