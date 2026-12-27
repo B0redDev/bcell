@@ -9,8 +9,13 @@ priv const MIN_TERM_BYTES: u64 = 3
 /// Candidates each ranking contributes to the fusion.
 priv const CANDIDATES: u64 = 50
 priv const RANK_OFFSET: f64 = 60.0
-/// Cosine under which a passage is unrelated; e5 scores even unrelated texts around 0.75.
-pub const MIN_COSINE: f64 = 0.80
+/// Cosine under which a passage is unrelated; e5 scores even unrelated texts up to about 0.83.
+pub const MIN_COSINE: f64 = 0.84
+
+/// Italian and English words that say nothing about the topic, each between spaces.
+priv const COMMON_WORDS: str = " ${COMMON_ITALIAN} ${COMMON_ENGLISH} "
+priv const COMMON_ITALIAN: str = "agli all alla alle allo anche ancora avere aveva che chi ciò come con cosa così cui dagli dai dal dall dalla dalle dallo degli dei del dell della delle dello deve devo dopo dove era erano essere fai fare fatto gli hai hanno lei loro lui mai mia mie miei mio molto negli nei nel nell nella nelle nello noi non nostra nostro ogni ora per perché però più poi prima può puoi qual quale quali quando quanti quanto quell quella quelle quelli quello quest questa queste questi questo qui sarà sei senza sia siamo sono sta stato sua sue sui sul sull sulla sulle sullo suo suoi tra tua tue tuo tuoi tutte tutti tutto una uno voi vuoi"
+priv const COMMON_ENGLISH: str = "about after also and any are been before but can could did does for from had has have her here him his how into its just like more most not now off one only our out over she should some such than that the their them then there these they this those was were what when where which while who why will with would you your"
 
 // ponytail: text stored twice (table + FTS); external-content FTS if the file grows past 1 GB
 priv const SCHEMA: str = """
@@ -217,7 +222,8 @@ priv fn vec_bytes(v: [f32]) -> std.bytes.Bytes {
     out
 }
 
-/// Search terms of `query`: runs of letters, digits, `_` and non-ASCII, lowercased, once each.
+/// Search terms of `query`: runs of letters, digits, `_` and non-ASCII, lowercased, once each,
+/// without [[COMMON_WORDS]].
 priv fn query_terms(query: str) -> Vec<str> {
     let out: Vec<str> = []
     let lower = std.text.ascii_lower_str(query)
@@ -228,7 +234,7 @@ priv fn query_terms(query: str) -> Vec<str> {
         while end < bytes.len() && is_term_byte(bytes[end]) { end += 1 }
         if end - at >= MIN_TERM_BYTES {
             let term: view str = lower[at..end]
-            if !out.contains(term) { out.push(term.to_owned()) }
+            if !COMMON_WORDS.contains(" $term ") && !out.contains(term) { out.push(term.to_owned()) }
         }
         at = end + 1
     }

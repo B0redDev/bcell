@@ -52,6 +52,12 @@ test "query terms drop punctuation, short words and repeats" {
     assert query_terms("Cache CACHE snake_case a bb") == ["cache", "snake_case"]
 }
 
+test "common Italian and English words are not searched" {
+    assert query_terms("La ricetta della carbonara, perché?") == ["ricetta", "carbonara"]
+    assert query_terms("where is the dell'ovest theory") == ["ovest", "theory"]
+    assert query_terms("come sono questi").is_empty()
+}
+
 priv fn row(id: i64, value: f64) -> Scored { Scored { id, created_at: id, value } }
 
 test "fusion rewards a row both rankings place high" {
