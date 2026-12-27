@@ -1,0 +1,72 @@
+namespace bcell
+
+/// One entry of `tests/golden.json`.
+@derive(std.Json)
+priv struct Golden {
+    prefix: str
+    text: str
+    ids: Vec<u32>
+    vec: Vec<f32>
+}
+
+priv fn golden() -> Vec<Golden> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<Golden>>(std.sys.Fs.read_text("tests/golden.json")?)?
+}
+
+priv fn tiny_table() -> std.bytes.Bytes {
+    let pieces: Vec<Piece> = [
+        Piece { text: "▁", score: -3.0, id: 10 }
+        Piece { text: "▁ab", score: -4.0, id: 11 }
+        Piece { text: "a", score: -2.0, id: 12 }
+        Piece { text: "b", score: -2.0, id: 13 }
+        Piece { text: "abc", score: -1.0, id: 14 }
+        Piece { text: "c", score: -5.0, id: 15 }
+    ]
+    build_table(pieces, 3, -5.0, b"\x00\x00\x00\x00")
+}
+
+priv fn tiny_encode(text: str) -> Vec<u32> fails { Fault } {
+    let bin = tiny_table()
+    let .Some(layout) = read_layout(bin) else { fail Fault { message: "bad table" } }
+    encode_with(bin, layout, text)
+}
+
+test "the best total score wins over the longest first piece" {
+    // "▁" + "abc" = -4 beats "▁ab" + "c" = -9.
+    assert tiny_encode("abc")? == [0, 10, 14, 2]
+    assert tiny_encode("ab")? == [0, 11, 2]
+}
+
+test "consecutive unknown characters become one unknown token" {
+    assert tiny_encode("èéa")? == [0, 10, 3, 12, 2]
+}
+
+test "runs of spaces count as one and the ends are trimmed" {
+    assert tiny_encode("  ab   ab ")? == [0, 11, 11, 2]
+    assert tiny_encode("   ")? == [0, 2]
+}
+
+test "long text stops at the token limit" {
+    let text: str = ""
+    for _ in 0..600 { text.push("ab ") }
+    let ids = tiny_encode(text)?
+    assert ids.len() == MAX_TOKENS
+    assert ids[MAX_TOKENS - 1] == EOS
+}
+
+test "a truncated table is refused" {
+    let bin = tiny_table()
+    bin.truncate(bin.len() - 1)
+    assert read_layout(bin) is .None
+}
+
+@tag("model")
+test "token ids equal the reference tokenizer" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.open(model_dir()?)?
+        defer Tokenizer.close(move tok)
+        for g in golden()? {
+            std.test.assert_eq(g.text, tok.encode("${g.prefix}${g.text}"), g.ids)
+        }
+    }
+}
