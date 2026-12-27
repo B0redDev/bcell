@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# End-to-end check of the built ./bcell against a throwaway database. Needs python3 and the model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+models="${BCELL_HOME:-$HOME/.local/share/bcell}/models"
+export BCELL_HOME
+BCELL_HOME=$(mktemp -d)
+trap 'rm -rf "$BCELL_HOME"' EXIT
+ln -s "$models" "$BCELL_HOME/models"
+
+fail() { echo "FAIL $1: $2" >&2; exit 1; }
+expect() { # name got want
+  [[ "$2" == *"$3"* ]] || fail "$1" "got '$2', want '$3'"
+  echo "ok   $1"
+}
+# Evaluates a Python expression over the JSON on stdin, as x.
+json() { python3 -c 'import json, sys; x = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+top() { ./bcell recall "$@" | json 'x[0]["text"] if x else ""'; }
+retain() { ./bcell retain --project "$@"; }
+
+expect "recall without a database" "$(./bcell recall "gatto")" "[]"
+
+cat_id=$(retain demo "Il gatto di Mario si chiama Pallina." | json 'x["ids"][0]')
+retain demo "La cache HTTP davanti al sito scade dopo dieci minuti." >/dev/null
+retain demo "The deploy script restarts the worker after running migrations." >/dev/null
+retain demo "Perché l'università è così lontana? Città, caffè, più, già." >/dev/null
+retain other "Segreto di un altro progetto." >/dev/null
+
+expect "same meaning, no shared word" "$(top --project demo "come si chiama il micio?")" "Pallina"
+expect "across languages" "$(top --project demo "how long are pages cached?")" "cache HTTP"
+expect "shared words" "$(top --project demo "worker restart after migrations")" "deploy script"
+[[ "$(./bcell recall --project demo "segreto")" != *Segreto* ]] || fail "project isolation" "a row of other leaked"
+echo "ok   project isolation"
+expect "--all crosses projects" "$(./bcell recall --all "segreto")" "Segreto"
+expect "text on standard input" "$(echo "segreto" | ./bcell recall --project other -)" "Segreto"
+
+expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")" '"stored":0,"duplicates":1'
+
+for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done
+wait
+expect "concurrent writers" "$(./bcell stats)" '"busy":6'
+
+expect "show" "$(./bcell show "$cat_id")" "Pallina"
+expect "forget" "$(./bcell forget "$cat_id")" '{"deleted":1}'
+[[ "$(./bcell recall --project demo "gatto Pallina")" != *Pallina* ]] || fail "forget" "still recalled"
+echo "ok   forgotten rows stay out of recall"
+./bcell show "$cat_id" 2>/dev/null && fail "show" "a forgotten id exits 0"
+
+# Two first writers race to create the database.
+rm "$BCELL_HOME"/bcell.db*
+retain race "Prima memoria della gara di scrittura." >/dev/null &
+retain race "Seconda memoria della gara di scrittura." >/dev/null &
+wait
+expect "concurrent creation" "$(./bcell stats)" '"memories":2'
+
+mcp=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"retain","arguments":{"text":"Mario preferisce il tè verde.","project":"mcp"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recall","arguments":{"query":"cosa beve Mario?","project":"mcp"}}}' \
+  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"recall","arguments":{"nope":1}}}' | ./bcell mcp)
+reply() { grep "\"id\":$1[,}]" <<<"$mcp" | json "$2"; }
+expect "mcp tools" "$(reply 2 '[t["name"] for t in x["result"]["tools"]]')" "['recall', 'retain', 'forget']"
+expect "mcp retain" "$(reply 3 'x["result"]["content"][0]["text"]')" '"stored":1'
+expect "mcp recall" "$(reply 4 'x["result"]["content"][0]["text"]')" "tè verde"
+expect "mcp bad arguments" "$(reply 5 'x["result"]["isError"]')" "True"
+echo "all passed"

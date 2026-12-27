@@ -1,0 +1,343 @@
+namespace bcell
+
+priv const VERSION: str = "0.1.0"
+/// Longest text read from standard input.
+priv const MAX_INPUT_BYTES: u64 = 16_777_216
+
+@derive(Copy, std.Eq, std.Show, cli.Value)
+priv enum Kind { Fact, Turn }
+
+@derive(cli.Command)
+@cli.Command(name: "bcell", about: "Long-term memory for AI agents")
+priv enum Cli {
+    @cli.Command(help: "Store TEXT")
+    Retain {
+        @cli.Command(value_name: "P", help: "Project it belongs to (default: every project)") project: Option<str>
+        @cli.Command(default: "fact", help: "What it is") kind: Kind
+        @cli.Command(value_name: "S", help: "Where it comes from, such as a session id") source: Option<str>
+        @cli.Command(positional: true, value_name: "TEXT", help: "Text; omitted or - reads standard input") text: Option<str>
+    }
+    @cli.Command(help: "Print the memories closest to QUERY")
+    Recall {
+        @cli.Command(value_name: "P", help: "Search this project and the global memories") project: Option<str>
+        @cli.Command(help: "Search every project") all: bool
+        @cli.Command(default: "8", value_name: "N", help: "Most memories to print") limit: u64
+        @cli.Command(positional: true, value_name: "QUERY", help: "Query; omitted or - reads standard input") query: Option<str>
+    }
+    @cli.Command(help: "Delete memories")
+    Forget {
+        @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
+        @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
+    }
+    @cli.Command(help: "Print one memory")
+    Show { @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64 }
+    @cli.Command(help: "Count the memories of each project")
+    Stats
+    @cli.Command(help: "Print the token ids of TEXT")
+    Tokenize { @cli.Command(positional: true, value_name: "TEXT", help: "Text; omitted or - reads standard input") text: Option<str> }
+    @cli.Command(help: "Print the vector of TEXT")
+    Embed {
+        @cli.Command(help: "Embed it as a question instead of a passage") query: bool
+        @cli.Command(positional: true, value_name: "TEXT", help: "Text; omitted or - reads standard input") text: Option<str>
+    }
+    @cli.Command(help: "Time the encoder on this machine")
+    Bench
+    @cli.Command(help: "Manage the model files")
+    Model(ModelCli)
+    @cli.Command(help: "Import the memories of omp's Mnemopi backend")
+    ImportMnemopi { @cli.Command(positional: true, value_name: "DIR", help: "Its data directory") dir: str }
+    @cli.Command(help: "Serve MCP on standard input and output")
+    Mcp
+}
+
+@derive(Copy, cli.Command)
+priv enum ModelCli {
+    @cli.Command(help: "Compile tokenizer.json to tokenizer.bin")
+    Prepare
+}
+
+@derive(Copy, std.Json)
+priv struct Forgotten { deleted: u64 }
+
+@derive(std.Json)
+priv struct Stats {
+    memories: u64
+    projects: Map<str, u64>
+    db_bytes: u64
+}
+
+@derive(Copy, std.Json)
+priv struct Bench {
+    query_tokens: u64
+    query_ms: f64
+    passage_tokens: u64
+    passage_ms: f64
+}
+
+@derive(Copy, std.Json)
+priv struct Imported {
+    rows: u64
+    stored: u64
+    duplicates: u64
+}
+
+/// `$BCELL_HOME`, or `~/.local/share/bcell`.
+priv fn home_dir() -> str needs { std.sys.Env } fails { Fault } {
+    if std.sys.Env.var("BCELL_HOME") is .Some(dir) && !dir.is_empty() { return dir }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Fault { message: "set BCELL_HOME or HOME" } }
+    std.path.join(home, ".local/share/bcell")
+}
+
+priv fn model_dir() -> str needs { std.sys.Env } fails { Fault } {
+    std.path.join(home_dir()?, "models/multilingual-e5-small")
+}
+
+priv fn db_path() -> str needs { std.sys.Env } fails { Fault } { std.path.join(home_dir()?, "bcell.db") }
+
+priv fn min_cosine() -> f64 needs { std.sys.Env } fails { Fault } {
+    let .Some(text) = std.sys.Env.var("BCELL_MIN_COSINE") else { return MIN_COSINE }
+    std.num.parse_f64(text) catch { _ => fail Fault { message: "BCELL_MIN_COSINE is not a number: $text" } }
+}
+
+/// `arg`, or standard input when it is missing or `-`.
+priv fn text_or_stdin(arg: Option<str>) -> str needs { std.sys.Stdio } fails { Fault } {
+    if arg is .Some(text) && text != "-" { return text.clone() }
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES) catch { e => fail io_fault(e) }
+    bytes.to_str() catch { _ => fail Fault { message: "standard input is not UTF-8" } }
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    match move command {
+        .Retain { project, kind, source, text } => {
+            let input = text_or_stdin(text)?
+            let origin = Origin {
+                project: project ?? ""
+                kind: if kind == Kind.Fact { "fact" } else { "turn" }
+                source: source ?? ""
+                created_at: now_seconds()
+            }
+            let engine = Engine.open(model_dir()?)?
+            defer Engine.close(move engine)
+            std.json.encode(retain(db_path()?, engine, origin, input)?)
+        }
+        .Recall { project, all, limit, query } => {
+            let input = text_or_stdin(query)?
+            let engine = Engine.open(model_dir()?)?
+            defer Engine.close(move engine)
+            let scope = Scope { project: project ?? "", all, limit, min_cosine: min_cosine()? }
+            std.json.encode(recall(db_path()?, engine, scope, input)?)
+        }
+        .Forget { id, more } => {
+            let ids: Vec<i64> = [id]
+            ids.append_copy(more)
+            std.json.encode(Forgotten { deleted: forget(db_path()?, ids)? })
+        }
+        .Show { id } => {
+            let .Some(hit) = show(db_path()?, id)? else { fail Fault { message: "no memory $id" } }
+            std.json.encode(hit)
+        }
+        .Stats => {
+            let path = db_path()?
+            let projects = count_projects(path)?
+            let memories: u64 = 0
+            for n in projects.values_view() { memories += n }
+            let db_bytes = if db_exists(path)? { (std.sys.Fs.stat(path) catch { e => fail io_fault(e) }).len } else { 0 }
+            std.json.encode(Stats { memories, projects, db_bytes })
+        }
+        .Tokenize { text } => {
+            let tok = Tokenizer.open(model_dir()?)?
+            defer Tokenizer.close(move tok)
+            std.json.encode(tok.encode(text_or_stdin(text)?))
+        }
+        .Embed { query, text } => {
+            let input = text_or_stdin(text)?
+            let engine = Engine.open(model_dir()?)?
+            defer Engine.close(move engine)
+            std.json.encode(embed(engine, input, query))
+        }
+        .Bench => std.json.encode(bench()?)
+        .Model(.Prepare) => std.json.encode(prepare(model_dir()?)?)
+        .ImportMnemopi { dir } => std.json.encode(import_mnemopi(dir)?)
+        .Mcp => {
+            serve_mcp()?
+            ""
+        }
+    }
+}
+
+priv fn bench() -> Bench needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Fault } {
+    let engine = Engine.open(model_dir()?)?
+    defer Engine.close(move engine)
+    let query = engine.tok.encode("query: how long are pages cached?")
+    let passage = engine.tok.encode("passage: ${"La cache serve le pagine più richieste. ".repeat(150)}")
+    passage.truncate(255)
+    passage.push(EOS)
+    Bench {
+        query_tokens: query.len()
+        query_ms: median_ms(engine.model, query)
+        passage_tokens: passage.len()
+        passage_ms: median_ms(engine.model, passage)
+    }
+}
+
+/// Median time of 20 embeddings of `ids`.
+priv fn median_ms(m: Model, ids: [u32]) -> f64 needs { std.tasks.Tasks } {
+    let runs: Vec<u64> = []
+    for _ in 0..20 {
+        let start = std.perf.now_ns()
+        let _ = embed_tokens(m, ids)[0].black_box()
+        runs.push(std.perf.now_ns() - start)
+    }
+    runs.sort()
+    (runs[9] + runs[10]).to_f64() / 2_000_000.0
+}
+
+/// Imports the conversations of every bank under `dir`; a bank's name is its project.
+priv fn import_mnemopi(dir: str) -> Imported needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Fault } {
+    let banks = std.path.join(dir, "banks")
+    let sources: Vec<(str, str)> = [("", std.path.join(dir, "mnemopi.db"))]
+    if db_exists(banks)? {
+        for entry in std.sys.Fs.list(banks) catch { e => fail io_fault(e) } {
+            // `<name>-<hash>`
+            let name: view str = entry.name[..entry.name.rfind("-") ?? entry.name.len()]
+            sources.push((std.text.ascii_lower_str(name.to_owned()), std.path.join(std.path.join(banks, entry.name), "mnemopi.db")))
+        }
+    }
+    let engine = Engine.open(model_dir()?)?
+    defer Engine.close(move engine)
+    let done = Imported { rows: 0, stored: 0, duplicates: 0 }
+    for (project, path) in sources {
+        if !db_exists(path)? { continue }
+        for table in ["working_memory", "episodic_memory"] {
+            let rows = read_rows(path, "SELECT content, timestamp, session_id FROM $table")?
+            for r in 0..rows.len() {
+                let stamp = text_cell(rows, r, 1)
+                let at = std.time.parse_rfc3339(stamp) catch { _ => fail Fault { message: "$path: bad timestamp $stamp" } }
+                let origin = Origin { project: project.clone(), kind: "turn", source: text_cell(rows, r, 2), created_at: at.ns / 1_000_000_000 }
+                let one = retain(db_path()?, engine, origin, text_cell(rows, r, 0))?
+                done.rows += 1
+                done.stored += one.stored
+                done.duplicates += one.duplicates
+            }
+        }
+    }
+    done
+}
+
+priv fn read_rows(path: str, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { Fault } {
+    try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        db.query(sql)?
+    } catch { e => fail Fault { message: "$path: $e" } }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecallArgs {
+    query: str
+    project: Option<str>
+    limit: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RetainArgs {
+    text: str
+    project: Option<str>
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ForgetArgs { id: i64 }
+
+priv fn tools() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new(
+            "recall",
+            "Search long-term memory for facts and past conversations.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"project":{"type":"string","description":"Search this project and the global memories; omitted: global only"},"limit":{"type":"integer","minimum":1}},"required":["query"]}"#)?,
+        )
+        mcp.Tool.new(
+            "retain",
+            "Store a durable fact (decision, preference, project context) in long-term memory.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"string","description":"Omitted: every project sees it"}},"required":["text"]}"#)?,
+        )
+        mcp.Tool.new(
+            "forget",
+            "Delete one memory by the id recall returned.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#)?,
+        )
+    ])?
+}
+
+priv fn call_tool(call: mcp.Tool.Call, engine: Engine) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    try {
+        match call.name {
+            "recall" => {
+                let args = call.decode<RecallArgs>()?
+                let scope = Scope { project: args.project ?? "", all: false, limit: args.limit ?? 8, min_cosine: min_cosine()? }
+                std.json.encode(recall(db_path()?, engine, scope, args.query)?)
+            }
+            "retain" => {
+                let args = call.decode<RetainArgs>()?
+                let origin = Origin { project: args.project ?? "", kind: "fact", source: "mcp", created_at: now_seconds() }
+                std.json.encode(retain(db_path()?, engine, origin, args.text)?)
+            }
+            "forget" => std.json.encode(Forgotten { deleted: forget(db_path()?, [call.decode<ForgetArgs>()?.id])? })
+            _ => fail Fault { message: "unknown tool ${call.name}" }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Fault { message: "bad arguments: ${call.arguments_raw}" }
+        _ => ?
+    }
+}
+
+priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    let engine = Engine.open(model_dir()?)?
+    defer Engine.close(move engine)
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("bcell", VERSION.clone()), tools()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = match try call_tool(call, engine) {
+                        .Ok(json) => mcp.Tool.Result.text(json)
+                        .Err(e) => mcp.Tool.Result.error(e.message)
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail Fault { message }
+        mcp.stdio.Error { message, .. } => fail Fault { message }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            let out = run(cli.parse_versioned<Cli>("", VERSION, std.os.args())?)?
+            if !out.is_empty() { std.sys.Stdio.write_out("$out\n")? }
+            0
+        } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0 { let _ = try std.sys.Stdio.write_out("$message\n") } else { std.sys.Stdio.eprintln(message) }
+                code
+            }
+            Fault { message } => {
+                std.sys.Stdio.eprintln("bcell: $message")
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bcell: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
