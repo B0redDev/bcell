@@ -35,7 +35,8 @@ echo "ok   project isolation"
 expect "--all crosses projects" "$(./bcell recall --all "segreto")" "Segreto"
 expect "text on standard input" "$(echo "segreto" | ./bcell recall --project other -)" "Segreto"
 
-expect "--min-words skips a shorter query" "$(./bcell recall --project demo --min-words 3 "e il gatto Pallina?")" "null"
+expect "--min-words skips a shorter query" "$(./bcell recall --project demo --min-words 3 "e il gatto Pallina")" "null"
+expect "--min-words lets a question be one word shorter" "$(top --project demo --min-words 3 "e il gatto Pallina?")" "Pallina"
 expect "--min-words keeps a long enough query" "$(top --project demo --min-words 3 "il gatto Pallina di Mario")" "Pallina"
 
 old_id=$(retain facts "La soglia del coseno di bcell è 0,80." | json 'x["ids"][0]')

@@ -2,7 +2,7 @@
 /// event as JSON, answers a prompt with memories and saves a finished turn.
 namespace bcell
 
-/// Fewest words, common ones aside, of a prompt worth searching with.
+/// Fewest words of a prompt worth searching with, as [[has_words]] counts them.
 priv const MIN_PROMPT_WORDS: u64 = 3
 priv const MAX_PROMPT_BYTES: u64 = 2000
 priv const HOOK_MEMORIES: u64 = 5
@@ -112,7 +112,7 @@ priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sy
     let prompt = event.prompt ?? ""
     let before = read_session(path) ?? HookSession { prompt: "", recalled: false }
     // An interrupted prompt loses its memories, and comes again when it is sent again.
-    let wanted = (!before.recalled || before.prompt == prompt) && query_terms(prompt).len() >= MIN_PROMPT_WORDS
+    let wanted = (!before.recalled || before.prompt == prompt) && has_words(prompt, MIN_PROMPT_WORDS)
     let answer = "{}"
     if wanted {
         let engine = Engine.open(model_dir()?)?

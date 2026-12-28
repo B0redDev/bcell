@@ -25,16 +25,16 @@ Two environment variables configure it; there is no configuration file:
 | Variable | Default | What it sets |
 |---|---|---|
 | `BCELL_HOME` | `~/.local/share/bcell` | Folder of the database and the model |
-| `BCELL_MIN_COSINE` | `0.84` | Lowest similarity a memory needs when it shares fewer than two words with the query |
+| `BCELL_MIN_COSINE` | `0.84` | Similarity around which a memory counts as related to the query; see [Limits](#limits) |
 
 The first write of each day copies the database to `backup/bcell-YYYY-MM-DD.db` in the same folder, and the last seven
 copies are kept. To go back to one, copy it over `bcell.db`.
 
 ### omp
 
-The extension recalls memories once per session, on the first prompt of at least three words, not counting common ones
-such as "della" or "with". It also saves each finished turn and adds the tools `bcell_recall`, `bcell_retain` and
-`bcell_forget`:
+The extension recalls memories once per session, on the first prompt of at least three words, or two in a question, not
+counting common ones such as "della" or "with". It also saves each finished turn and adds the tools `bcell_recall`,
+`bcell_retain` and `bcell_forget`:
 
 ```sh
 ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
@@ -80,7 +80,7 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 | Command | What it does |
 |---|---|
 | `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
-| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
+| `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`; a question needs one less. |
 | `list [--project P] [--kind fact\|turn] [--limit N]` | Prints the newest facts, or conversations with `--kind turn`. With a project, only its own and the global ones. |
 | `browse` | Opens the browser below, to read, search and delete memories. |
 | `forget ID...` | Deletes memories. |
@@ -111,9 +111,12 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 - The model reads at most 512 tokens of a passage. Dense code can pass that within 1200 bytes; its tail then counts
   only for word search.
 - Recall compares the query with every memory in scope, which stays fast up to about 200,000 passages.
-- Memories with a cosine under 0.84 count as unrelated unless they share two words with the query, or its only word.
-  Common Italian and English words, such as "della" or "with", don't count as shared. Facts pass at 0.80 in the
-  project you recall for, and at 0.82 when the query names their project.
+- A memory counts as related from a cosine of 0.84 if it is a fact, 0.858 if it is a conversation. Facts pass at 0.80 in
+  the project you recall for, and at 0.82 when the query names their project; any other fact from 0.822 comes last,
+  when there is room.
+- Sharing words with the query is enough from a cosine of 0.822, if they are at least two and make 40% of its words,
+  where rare words weigh more. A memory with all the words always counts. Common Italian and English words, such as
+  "della" or "with", are ignored.
 - Text is expected in Unicode NFC, the form keyboards and editors produce.
 
 ## Development

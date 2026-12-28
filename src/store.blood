@@ -11,6 +11,11 @@ priv const CANDIDATES: u64 = 50
 priv const RANK_OFFSET: f64 = 60.0
 /// Cosine under which a passage is unrelated; e5 scores even unrelated texts up to about 0.83.
 pub const MIN_COSINE: f64 = 0.84
+/// Around the threshold a cosine alone is no proof: a turn must be this much over it, or share words with the query,
+/// and a fact down to this much under it may take a place that is left.
+priv const UNSURE: f64 = 0.018
+/// Part of the query's words a row must share, each weighted by how rare it is.
+priv const MIN_SHARED: f64 = 0.4
 
 priv const OPEN_PROJECT_MARGIN: f64 = 0.04
 priv const NAMED_PROJECT_MARGIN: f64 = 0.02
@@ -302,6 +307,13 @@ priv fn query_terms(query: str) -> Vec<str> {
 @inline
 priv fn is_term_byte(b: u8) -> bool { b >= 0x80 || b == '_' || std.text.is_ascii_alnum(b) }
 
+/// Whether `prompt` has `min` words to search with, common ones aside. A question needs one less: "ventole ARGB?"
+/// asks for something, "riprova adesso" does not.
+priv fn has_words(prompt: str, min: u64) -> bool {
+    let asks: u64 = if prompt.contains("?") { 1 } else { 0 }
+    query_terms(prompt).len() + asks >= min
+}
+
 /// A row's place in one ranking.
 @derive(Copy)
 priv struct Scored {
@@ -327,18 +339,23 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
 
         let lexical: Vec<Scored> = []
         let terms = query_terms(query)
-        // One word shared out of many says little: "ricetta della torta" and a crafting recipe.
-        let needed = std.num.min(terms.len(), 2)
         lexical_scores(mut store.db, terms)?.for_each { id, found =>
-            if found.terms >= needed && cosines.lookup(id) is .Some(r) { lexical.push(Scored { value: found.bm25, ..r }) }
+            if cosines.lookup(id) is .Some(r) {
+                // A few words shared out of many say little: "ricetta della torta" and a crafting recipe.
+                let related = found.terms >= 2 && found.share >= MIN_SHARED && r.value >= scope.min_cosine - UNSURE
+                if related || found.terms == terms.len() { lexical.push(Scored { value: found.bm25, ..r }) }
+            }
         }
         let margins = fact_margins(mut store.db, scope, query)?
-        rows.retain { r => r.value >= scope.min_cosine - (margins.lookup(r.id) ?? 0.0) }
+        rows.retain { r => r.value >= scope.min_cosine - UNSURE || margins.contains(r.id) }
+        let sure = [r for r in rows if r.value >= (if r.fact { scope.min_cosine - (margins.lookup(r.id) ?? 0.0) } else { scope.min_cosine + UNSURE })]
         let hits: Vec<Hit> = []
         // Ranked apart: a busy project has more turns than candidates, and they would push its facts out.
-        let facts = fuse([[r for r in lexical if r.fact], [r for r in rows if r.fact]])
-        let turns = fuse([[r for r in lexical if !r.fact], [r for r in rows if !r.fact]])
-        for best in facts_first(facts, turns, scope.limit) {
+        let facts = fuse([[r for r in lexical if r.fact], [r for r in sure if r.fact]])
+        let turns = fuse([[r for r in lexical if !r.fact], [r for r in sure if !r.fact]])
+        let unsure = [r for r in rows if r.fact && r.value >= scope.min_cosine - UNSURE && !facts.any { f => f.id == r.id }]
+        sort_best(mut unsure)
+        for best in facts_first(facts, turns, unsure, scope.limit) {
             let .Some(dense) = cosines.get_view(best.id) else { continue }
             if load_hit(mut store.db, best.id, best.value, dense.value)? is .Some(hit) { hits.push(hit) }
         }
@@ -379,12 +396,16 @@ priv fn names_project(query: str, project: str) -> bool {
 @inline
 priv fn is_name_byte(b: u8) -> bool { b == '-' || is_term_byte(b) }
 
-/// At most `limit` rows, led by facts that take at most half of them while there are turns to show.
-priv fn facts_first(facts: [Scored], turns: [Scored], limit: u64) -> Vec<Scored> {
+/// At most `limit` rows, led by facts that take at most half of them while there are turns to show. `unsure` facts
+/// close the list, in what the others leave of that half.
+priv fn facts_first(facts: [Scored], turns: [Scored], unsure: [Scored], limit: u64) -> Vec<Scored> {
+    let half = (limit + 1) / 2
     let spare = limit - std.num.min(limit, turns.len())
-    let led = std.num.min(facts.len(), std.num.max((limit + 1) / 2, spare))
+    let led = std.num.min(facts.len(), std.num.max(half, spare))
+    let last = std.num.min(unsure.len(), half - std.num.min(half, led))
     let out: Vec<Scored> = [r for r in facts[..led]]
-    for r in turns[..std.num.min(turns.len(), limit - led)] { out.push(r) }
+    for r in turns[..std.num.min(turns.len(), limit - led - last)] { out.push(r) }
+    for r in unsure[..last] { out.push(r) }
     out
 }
 
@@ -466,22 +487,31 @@ priv fn blob_dot(a: [f32], blob: [u8]) -> f32 {
 @derive(Copy)
 priv struct Lexical {
     terms: u64
+    /// Part of the query's words the row holds, from 0 to 1; a rare word weighs more.
+    share: f64
+    /// Summed, higher is better.
     bm25: f64
 }
 
-/// Summed BM25 (higher is better) of every row holding at least one term of `query`.
+/// Every row holding at least one of `terms`.
 priv fn lexical_scores(mut db: bsqlite.Database, terms: [str]) -> Map<i64, Lexical> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Map<i64, Lexical> = Map.new()
+    let count = int_cell(db.query("SELECT count(*) FROM memory")?, 0, 0).to_f64()
+    let total = 0.0
     for term in terms {
         let rows = db.query_params("SELECT rowid, bm25(mem_fts) FROM mem_fts WHERE mem_fts MATCH ?", [bsqlite.OwnedVal.text("\"$term\"")])?
+        let weight = std.f64.ln((count + 1.0) / (rows.len().to_f64() + 0.5))
+        total += weight
         for r in 0..rows.len() {
             let id = int_cell(rows, r, 0)
             let .Some(cell) = rows.cell(r, 1) else { continue }
-            let before = out.lookup(id) ?? Lexical { terms: 0, bm25: 0.0 }
-            out.insert(id, Lexical { terms: before.terms + 1, bm25: before.bm25 - (cell.as_f64() ?? 0.0) })
+            let before = out.lookup(id) ?? Lexical { terms: 0, share: 0.0, bm25: 0.0 }
+            out.insert(id, Lexical { terms: before.terms + 1, share: before.share + weight, bm25: before.bm25 - (cell.as_f64() ?? 0.0) })
         }
     }
-    out
+    let shares: Map<i64, Lexical> = Map.with_capacity(out.len())
+    out.for_each { id, found => shares.insert(id, Lexical { share: found.share / total, ..found }) }
+    shares
 }
 
 /// Reciprocal rank fusion of `lists`; `value` of the result is the fused score.
