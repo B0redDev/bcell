@@ -353,17 +353,35 @@ priv fn facts_first(ranked: [Scored], limit: u64) -> Vec<Scored> {
 
 priv fn load_hit(mut db: bsqlite.Database, id: i64, score: f64, cosine: f64) -> Option<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
     let row = db.query_params("SELECT project, kind, source, created_at, text FROM memory WHERE id = ?", [.Int(id)])?
-    if row.is_empty() { return .None }
-    .Some(Hit {
+    if row.is_empty() { .None } else { .Some(read_hit(row, 0, id, score, cosine)) }
+}
+
+/// The memory whose project, kind, source, time and text are the first columns of row `r`.
+priv fn read_hit(rows: bsqlite.RowSet, r: u64, id: i64, score: f64, cosine: f64) -> Hit {
+    Hit {
         id
         score
         cosine
-        project: text_cell(row, 0, 0)
-        kind: text_cell(row, 0, 1)
-        source: text_cell(row, 0, 2)
-        created_at: int_cell(row, 0, 3)
-        text: text_cell(row, 0, 4)
-    })
+        project: text_cell(rows, r, 0)
+        kind: text_cell(rows, r, 1)
+        source: text_cell(rows, r, 2)
+        created_at: int_cell(rows, r, 3)
+        text: text_cell(rows, r, 4)
+    }
+}
+
+/// The newest `scope.limit` memories in scope, only of `kind` when it is not empty.
+pub fn list_memories(path: str, scope: Scope, kind: str) -> Vec<Hit> needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return [] }
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let rows = store.db.query_params(
+            "SELECT project, kind, source, created_at, text, id FROM memory WHERE (?1 OR project = ?2 OR project = '') AND (?3 = '' OR kind = ?3) ORDER BY created_at DESC, id DESC LIMIT ?4",
+            [bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project), bsqlite.OwnedVal.text(kind), .Int(scope.limit.to_i64())],
+        )?
+        [read_hit(rows, r, int_cell(rows, r, 5), 0.0, 0.0) for r in 0..rows.len()]
+    } catch { e => fail db_fault(e) }
 }
 
 priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str {

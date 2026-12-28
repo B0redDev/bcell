@@ -1,0 +1,559 @@
+/// The terminal browser. Its look is opentg's: warm neutrals, one accent, ordered dithering, pixel avatars.
+namespace bcell
+
+/// Memories loaded for browsing. ponytail: the newest ones; page from SQLite if anyone keeps more
+priv const BROWSED: u64 = 20_000
+priv const FOUND: u64 = 50
+priv const SIDEBAR: u64 = 26
+priv const HEADER: u64 = 6
+/// Columns from which the text sits beside the list instead of under it.
+priv const BESIDE: u64 = 104
+
+priv const BAYER: [u8; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+@derive(Copy)
+priv struct Colors {
+    surface: u32
+    raised: u32
+    line: u32
+    ink: u32
+    muted: u32
+    accent: u32
+    danger: u32
+}
+
+priv const DARK: Colors = Colors { surface: 0x101011, raised: 0x1e1e21, line: 0x303033, ink: 0xeceae4, muted: 0xa09e95, accent: 0x5b97ff, danger: 0xff6f61 }
+priv const LIGHT: Colors = Colors { surface: 0xf4f2eb, raised: 0xfffefa, line: 0xc6c2b4, ink: 0x161614, muted: 0x5c5a52, accent: 0x1d4fd8, danger: 0xb3261a }
+
+pub struct Project {
+    name: str
+    /// Shown instead of `name` for every project and for the global memories.
+    label: str
+    all: bool
+    count: u64
+}
+
+pub struct Browser {
+    /// Newest first.
+    memories: Vec<Hit>
+    projects: Vec<Project>
+    project: u64
+    facts_only: bool
+    query: str
+    typing: bool
+    /// Places in `memories` of the listed ones.
+    shown: Vec<u64>
+    cursor: u64
+    top: u64
+    /// First visible line of the open memory.
+    scroll: u64
+    confirming: bool
+    notice: str
+}
+
+/// What a key asks for beyond the browser's own state.
+@derive(Copy, std.Eq, std.Show)
+pub enum Ask { Nothing, Search, Forget, Quit }
+
+pub fn Browser.new(move memories: Vec<Hit>) -> Browser {
+    let b = Browser {
+        memories: move memories, projects: [], project: 0, facts_only: true, query: "", typing: false
+        shown: [], cursor: 0, top: 0, scroll: 0, confirming: false, notice: ""
+    }
+    b.count_projects()
+    b.filter()
+    b
+}
+
+priv fn Browser.count_projects(mut b: Browser) {
+    let counts: Map<str, u64> = Map.new()
+    for m in b.memories {
+        if !b.facts_only || m.kind == "fact" { counts.insert(m.project.clone(), (counts.lookup(m.project) ?? 0) + 1) }
+    }
+    let total: u64 = 0
+    let projects: Vec<Project> = []
+    counts.for_each { name, count =>
+        total += count
+        projects.push(Project { name: name.clone(), label: if name.is_empty() { "global" } else { name.clone() }, all: false, count })
+    }
+    projects.sort_by { x, y => if x.count == y.count { x.name.cmp(y.name) } else { y.count.cmp(x.count) } }
+    // The open project stays open across a recount.
+    let open = if b.project > 0 && b.project < b.projects.len() { b.projects[b.project].label.clone() } else { "" }
+    b.projects = [Project { name: "", label: "everything", all: true, count: total }]
+    b.project = 0
+    for p in move projects {
+        if p.label == open { b.project = b.projects.len() }
+        b.projects.push(p)
+    }
+}
+
+priv fn Browser.lists(b: Browser, m: Hit) -> bool {
+    let p: view Project = b.projects[b.project]
+    (p.all || m.project == p.name) && (!b.facts_only || m.kind == "fact")
+}
+
+/// Lists the memories of the open project, newest first.
+priv fn Browser.filter(mut b: Browser) {
+    let shown: Vec<u64> = [i for i in 0..b.memories.len() if b.lists(b.memories[i])]
+    b.show_list(move shown)
+}
+
+/// Lists the memories of the open project among `ids`, in that order, then the others that hold the query's text.
+pub fn Browser.show_found(mut b: Browser, ids: Vec<i64>) {
+    let places: Map<i64, u64> = Map.new()
+    for i in 0..b.memories.len() { places.insert(b.memories[i].id, i) }
+    let shown: Vec<u64> = []
+    for id in ids {
+        if places.lookup(id) is .Some(i) && b.lists(b.memories[i]) { shown.push(i) }
+    }
+    let near: Set<u64> = Set.new()
+    for i in shown { let _ = near.insert(i) }
+    let wanted = std.text.ascii_lower_str(b.query.trim())
+    for i in 0..b.memories.len() {
+        let m: view Hit = b.memories[i]
+        if !near.contains(i) && b.lists(m) && std.text.ascii_lower_str(m.text).contains(wanted) { shown.push(i) }
+    }
+    b.show_list(move shown)
+}
+
+priv fn Browser.show_list(mut b: Browser, move shown: Vec<u64>) {
+    b.shown = move shown
+    b.cursor = 0
+    b.top = 0
+    b.scroll = 0
+}
+
+priv fn Browser.open_memory(b: Browser) -> Option<u64> { b.shown.get_cloned(b.cursor) }
+
+priv fn Browser.move_to(mut b: Browser, to: u64) {
+    b.cursor = std.num.min(to, std.num.max(b.shown.len(), 1) - 1)
+    b.scroll = 0
+}
+
+/// Lists again after the project or the kind changed: the search, or everything.
+priv fn Browser.relist(mut b: Browser) -> Ask {
+    if b.query.is_empty() {
+        b.filter()
+        .Nothing
+    } else {
+        .Search
+    }
+}
+
+pub fn Browser.remove_open(mut b: Browser) {
+    let .Some(gone) = b.open_memory() else { return }
+    let cursor = b.cursor
+    let _ = b.shown.try_remove(cursor)
+    for i in 0..b.shown.len() {
+        if b.shown[i] > gone { b.shown[i] -= 1 }
+    }
+    let _ = b.memories.try_remove(gone)
+    b.count_projects()
+    b.move_to(cursor)
+}
+
+pub fn Browser.on_key(mut b: Browser, code: u32, mods: u8) -> Ask {
+    let ctrl = mods & ui.tokens.MOD_CTRL != 0
+    if ctrl && code == 'c' { return .Quit }
+    b.notice = ""
+    if b.confirming {
+        b.confirming = false
+        return if code == 'y' { .Forget } else { .Nothing }
+    }
+    if b.typing { return b.on_search_key(code, ctrl) }
+    let last = b.projects.len() - 1
+    if code == 'q' { return .Quit }
+    if code == terminal.KEY_ESCAPE {
+        if b.query.is_empty() { return .Quit }
+        b.query = ""
+        return b.relist()
+    }
+    if code == '/' { b.typing = true }
+    if code == 'x' || code == terminal.KEY_DELETE { b.confirming = !b.shown.is_empty() }
+    if code == terminal.KEY_DOWN || code == 'j' { b.move_to(b.cursor + 1) }
+    if code == terminal.KEY_UP || code == 'k' { b.move_to(b.cursor - std.num.min(b.cursor, 1)) }
+    if code == terminal.KEY_HOME || code == 'g' { b.move_to(0) }
+    if code == terminal.KEY_END || code == 'G' { b.move_to(b.shown.len()) }
+    if code == terminal.KEY_PAGE_DOWN || code == ' ' { b.scroll += 8 }
+    if code == terminal.KEY_PAGE_UP { b.scroll -= std.num.min(b.scroll, 8) }
+    if code == 'f' {
+        b.facts_only = !b.facts_only
+        b.count_projects()
+        return b.relist()
+    }
+    let back = code == terminal.KEY_LEFT || (code == terminal.KEY_TAB && mods & ui.tokens.MOD_SHIFT != 0)
+    if back || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB {
+        b.project = if back { if b.project == 0 { last } else { b.project - 1 } } else if b.project == last { 0 } else { b.project + 1 }
+        return b.relist()
+    }
+    .Nothing
+}
+
+priv fn Browser.on_search_key(mut b: Browser, code: u32, ctrl: bool) -> Ask {
+    if code == terminal.KEY_ENTER || code == terminal.KEY_DOWN {
+        b.typing = false
+        return .Nothing
+    }
+    if code == terminal.KEY_ESCAPE {
+        b.typing = false
+        b.query = ""
+        return b.relist()
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if b.query.is_empty() { return .Nothing }
+        b.query = b.query[..b.query.floor_char_boundary(b.query.len() - 1)].clone()
+        return b.relist()
+    }
+    if ctrl || code < ' ' || code >= 0xe000 && code < 0xf900 || code > 0x10ffff { return .Nothing }
+    std.text.push_char(mut b.query, std.text.Char(code))
+    .Search
+}
+
+/// Adds pasted text to the search, on one line.
+pub fn Browser.on_paste(mut b: Browser, text: str) -> Ask {
+    if !b.typing { return .Nothing }
+    b.query.push(terminal.sanitize(text).replace("\n", " "))
+    .Search
+}
+
+priv fn pen(ink: u32, ground: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(ink), terminal.hex_color(ground)) }
+
+priv fn bold(ink: u32, ground: u32) -> terminal.Style { terminal.Style { attr: terminal.ATTR_BOLD, ..pen(ink, ground) } }
+
+/// Inks each dot of `area` whose density, from its place across and down (both 0 to 1), beats the Bayer matrix.
+priv fn dither(mut g: terminal.Grid, area: ui.tokens.Area, style: terminal.Style, density: (f64, f64) -> f64) {
+    // Octants draw 2 x 4 dots a cell. Without them a dot is a quadrant, two octant dots tall.
+    let tall: u64 = if g.glyphs is .Octant { 1 } else { 2 }
+    let w = area.w.to_u64() * 2
+    let h = area.h.to_u64() * 4 / tall
+    for row in 0..area.h.to_u64() {
+        for col in 0..area.w.to_u64() {
+            let mask: u8 = 0
+            for dot in 0..8 {
+                let x = col * 2 + dot % 2
+                let y = (row * 4 + dot / 2) / tall
+                let ink = density(x.to_f64() / (w - 1).to_f64(), y.to_f64() / (h - 1).to_f64())
+                if ink * 64.0 > BAYER[(y % 8) * 8 + x % 8].to_f64() + 0.5 { mask |= 1u8 << dot.to_u8() }
+            }
+            if mask != 0 { terminal.put_octant(mut g, area.x.to_u64() + col, area.y.to_u64() + row, mask, style) }
+        }
+    }
+}
+
+priv fn name_hash(name: str) -> u32 {
+    let hash: u32 = 2_166_136_261
+    for c in name.chars() { hash = (hash ^ c).wrapping_mul(16_777_619) }
+    hash
+}
+
+/// `hsl(hue 65% 58%)`, the hue mixed so that close hashes get distant colors.
+priv fn name_color(name: str) -> u32 {
+    let hue = ((name_hash(name).wrapping_mul(2_654_435_769).to_u64() * 360) >> 32).to_u32()
+    (hue_channel(hue, 0) << 16) | (hue_channel(hue, 8) << 8) | hue_channel(hue, 4)
+}
+
+priv fn hue_channel(hue: u32, n: u32) -> u32 {
+    let k = ((n * 30 + hue) % 360).to_f64() / 30.0
+    let slope = std.num.min(std.num.min(k - 3.0, 9.0 - k), 1.0)
+    ((0.58 - 0.273 * std.num.max(slope, -1.0)) * 255.0 + 0.5).to_u32()
+}
+
+priv fn face_dot(hash: u32, col: u64, row: u64) -> bool { row < 7 && (hash >> (row * 4 + std.num.min(col, 6 - col)).to_u32()) & 1 == 1 }
+
+/// A mirrored 7 x 7 pixel face, always the same for the same name, in 7 x 4 cells.
+priv fn avatar(mut g: terminal.Grid, x: u64, y: u64, name: str, ground: u32) {
+    let hash = name_hash(name)
+    let ink = name_color(name)
+    for row in 0..4 {
+        for col in 0..7 {
+            let mask: u8 = (if face_dot(hash, col, row * 2) { 0x0f } else { 0 }) | (if face_dot(hash, col, row * 2 + 1) { 0xf0 } else { 0 })
+            terminal.put_octant(mut g, x + col, y + row, mask, pen(ink, ground))
+        }
+    }
+}
+
+priv fn day_of(seconds: i64) -> str { std.time.format_date(std.time.civil_from_days(seconds / 86_400)) }
+
+/// The first line of `text` that says something, without who said it or Markdown marks.
+priv fn headline(text: str) -> str {
+    for line in text.lines() {
+        let bare = line.replace("**", "").replace("`", "").replace("User: ", "").replace("Assistant: ", "").trim()
+        // Tables and notes need their context; the next line says more.
+        if bare.starts_with("|") || bare.starts_with(":::") || bare.starts_with("<") { continue }
+        let from: u64 = 0
+        while from < bare.len() && (bare.byte(from) == '#' || bare.byte(from) == '>' || bare.byte(from) == '-' || bare.byte(from) == ' ') { from += 1 }
+        if from < bare.len() { return bare[from..].clone() }
+    }
+    text.trim()
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+priv fn paint(mut g: terminal.Grid, mut b: Browser, c: Colors) {
+    let (w, h) = (g.cols, g.rows)
+    terminal.clear_rect(mut g, terminal.rect(0, 0, w, h), pen(c.ink, c.surface))
+    if w < 40 || h < 18 {
+        let _ = terminal.put_str_clipped(mut g, 0, 0, w, "Make the window larger.", pen(c.ink, c.surface))
+        return
+    }
+    let go = if b.confirming { c.danger } else { c.accent }
+    paint_header(mut g, b, c, go)
+    let sidebar = if w >= 76 { SIDEBAR } else { 0 }
+    let bottom = h - 2
+    if sidebar > 0 {
+        paint_projects(mut g, b, c, go, bottom)
+        terminal.vline(mut g, sidebar - 1, HEADER, bottom - HEADER, .Single, pen(c.line, c.surface))
+    }
+    if w >= BESIDE {
+        let list = (w - sidebar) * 2 / 5
+        let x = sidebar + list
+        paint_list(mut g, terminal.rect(sidebar, HEADER, list, bottom - HEADER), mut b, c, go)
+        terminal.vline(mut g, x, HEADER, bottom - HEADER, .Single, pen(c.line, c.surface))
+        paint_memory(mut g, terminal.rect(x + 1, HEADER, w - x - 1, bottom - HEADER), mut b, c)
+    } else {
+        // Two memories at least, whatever the height.
+        let list = std.num.max((bottom - HEADER) / 3, 6)
+        paint_list(mut g, terminal.rect(sidebar, HEADER, w - sidebar, list), mut b, c, go)
+        terminal.hline(mut g, sidebar, HEADER + list, w - sidebar, .Single, pen(c.line, c.surface))
+        paint_memory(mut g, terminal.rect(sidebar, HEADER + list + 1, w - sidebar, bottom - HEADER - list - 1), mut b, c)
+    }
+    paint_footer(mut g, b, c, go)
+}
+
+priv fn paint_header(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
+    let w = g.cols
+    dither(mut g, terminal.rect(0, 0, w, 4), pen(go, c.surface)) { u, v => 1.0 - std.f64.hypot(1.0 - u, v) / 0.6 }
+    let _ = terminal.put_str(mut g, 2, 1, "bcell", bold(c.ink, c.surface))
+    let facts: u64 = 0
+    for m in b.memories { if m.kind == "fact" { facts += 1 } }
+    let _ = terminal.put_str(mut g, 2, 2, "${plural(b.memories.len(), "memory", "memories")}, ${plural(facts, "fact", "facts")}", pen(c.muted, c.surface))
+
+    let open = bold(c.ink, c.surface)
+    let closed = pen(c.muted, c.surface)
+    let x = terminal.put_str(mut g, 2, 4, "Facts", if b.facts_only { open } else { closed })
+    x = terminal.put_str(mut g, x + 3, 4, "All", if b.facts_only { closed } else { open })
+    terminal.hline(mut g, 0, 5, w, .Single, pen(c.line, c.surface))
+    // The open tab is underlined by the accent on the rule below it.
+    if b.facts_only { terminal.hline(mut g, 2, 5, 5, .Thick, pen(go, c.surface)) } else { terminal.hline(mut g, 10, 5, 3, .Thick, pen(go, c.surface)) }
+
+    let at = std.num.max(x + 4, if w >= 76 { SIDEBAR + 1 } else { 0 })
+    let _ = terminal.put_str(mut g, at, 4, "/", pen(if b.typing { go } else { c.muted }, c.surface))
+    if b.query.is_empty() && !b.typing {
+        let _ = terminal.put_str_clipped(mut g, at + 2, 4, w - at - 2, "Search by words or meaning", pen(c.muted, c.surface))
+    } else {
+        let room = w - at - 4
+        let end = terminal.put_str_fit(mut g, at + 2, 4, room, b.query, pen(c.ink, c.surface), .Left)
+        if b.typing { let _ = terminal.put_str(mut g, end, 4, "▏", pen(go, c.surface)) }
+    }
+}
+
+priv fn paint_projects(mut g: terminal.Grid, b: Browser, c: Colors, go: u32, bottom: u64) {
+    let rows = bottom - HEADER - 1
+    let from = if b.project >= rows { b.project + 1 - rows } else { 0 }
+    for i in from..std.num.min(b.projects.len(), from + rows) {
+        let p: view Project = b.projects[i]
+        let y = HEADER + 1 + i - from
+        let open = i == b.project
+        if open { let _ = terminal.put_str(mut g, 0, y, "▌", pen(go, c.surface)) }
+        let swatch = if p.all { c.ink } else { name_color(p.label) }
+        let _ = terminal.put_str(mut g, 2, y, "■", pen(swatch, c.surface))
+        let count = "${p.count}"
+        let _ = terminal.put_str_fit(mut g, 4, y, SIDEBAR - 8 - count.len(), p.label, if open { bold(c.ink, c.surface) } else { pen(c.muted, c.surface) }, .Right)
+        let _ = terminal.put_str(mut g, SIDEBAR - 3 - count.len(), y, count, pen(c.muted, c.surface))
+    }
+}
+
+/// Two lines and a gap for each memory.
+priv fn paint_list(mut g: terminal.Grid, area: ui.tokens.Area, mut b: Browser, c: Colors, go: u32) {
+    let (x, y, w, h) = (area.x.to_u64(), area.y.to_u64(), area.w.to_u64(), area.h.to_u64())
+    if b.shown.is_empty() {
+        let why = if !b.query.is_empty() { "Nothing close to that." } else if b.facts_only { "No facts here yet. f shows every memory." } else { "No memories yet." }
+        let _ = terminal.put_str_fit(mut g, x + 2, y + 1, w - 3, why, pen(c.muted, c.surface), .Right)
+        return
+    }
+    let fit = std.num.max(h / 3, 1)
+    if b.cursor < b.top { b.top = b.cursor }
+    if b.cursor >= b.top + fit { b.top = b.cursor + 1 - fit }
+    for i in b.top..std.num.min(b.shown.len(), b.top + fit) {
+        let m: view Hit = b.memories[b.shown[i]]
+        let row = y + 1 + (i - b.top) * 3
+        let open = i == b.cursor
+        let ground = if open { c.raised } else { c.surface }
+        if open {
+            // The selection dissolves into the page on its right.
+            let solid = w - std.num.min(w / 4, 14)
+            terminal.clear_rect(mut g, terminal.rect(x, row, solid, 2), pen(c.ink, c.raised))
+            dither(mut g, terminal.rect(x + solid, row, w - solid, 2), pen(c.raised, c.surface)) { u, _ => 1.0 - u }
+            terminal.fill_rect(mut g, terminal.rect(x, row, 1, 2), std.text.Char(0x258c), pen(go, c.raised))
+        }
+        let room = w - std.num.min(w / 4, 14) - 2
+        let title = terminal.sanitize(headline(m.text))
+        let _ = terminal.put_str_fit(mut g, x + 2, row, if open { room } else { w - 4 }, title, if open { bold(c.ink, ground) } else { pen(c.ink, ground) }, .Right)
+        let of = if m.project.is_empty() { "global" } else { m.project.clone() }
+        let mark = if m.kind == "fact" && !b.facts_only { "fact, " } else { "" }
+        let _ = terminal.put_str_fit(mut g, x + 2, row + 1, room, "$mark${day_of(m.created_at)}, $of", pen(c.muted, ground), .Right)
+    }
+}
+
+/// The open memory: its project's face, where it comes from, and the whole text.
+priv fn paint_memory(mut g: terminal.Grid, area: ui.tokens.Area, mut b: Browser, c: Colors) {
+    let (x, y, w, h) = (area.x.to_u64() + 2, area.y.to_u64(), area.w.to_u64() - 4, area.h.to_u64())
+    let .Some(place) = b.open_memory() else {
+        paint_paper(mut g, area, c)
+        return
+    }
+    let m: view Hit = b.memories[place]
+    let label = if m.project.is_empty() { "global" } else { m.project.clone() }
+    let kind = if m.kind == "fact" { "Fact" } else { "Conversation" }
+    // A short space goes to the text.
+    let head: u64 = if h < 14 { 1 } else { 6 }
+    if head == 1 {
+        let end = terminal.put_str_fit(mut g, x, y, w, label, bold(c.ink, c.surface), .Right)
+        let _ = terminal.put_str_clipped(mut g, end + 2, y, w - std.num.min(w, end + 2 - x), "$kind, ${day_of(m.created_at)}, #${m.id}", pen(c.muted, c.surface))
+    } else {
+        avatar(mut g, x, y + 1, label, c.surface)
+        let _ = terminal.put_str_fit(mut g, x + 9, y + 1, w - 9, label, bold(c.ink, c.surface), .Right)
+        let _ = terminal.put_str_fit(mut g, x + 9, y + 2, w - 9, "$kind, ${day_of(m.created_at)}", pen(c.muted, c.surface), .Right)
+        let from = if m.source.is_empty() { "" } else { ", from ${terminal.sanitize(m.source)}" }
+        let _ = terminal.put_str_fit(mut g, x + 9, y + 3, w - 9, "#${m.id}$from", pen(c.muted, c.surface), .Right)
+    }
+
+    let text = terminal.sanitize(m.text)
+    let columns = std.num.min(w, 88)
+    let lines: Vec<ui.tokens.TextLine> = []
+    let at: u64 = 0
+    while at <= text.len() { lines.push(ui.tokens.next_wrapped_line_with(text, columns, mut at, g.width_method)) }
+    let first = y + head
+    // A text that does not fit gives its last row to the count of what is left.
+    let rows = if lines.len() > h - head { h - head - 1 } else { h - head }
+    b.scroll = std.num.min(b.scroll, lines.len() - std.num.min(lines.len(), rows))
+    let strong = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        // Bold never outlives its paragraph.
+        if line.start == 0 || text.byte(line.start - 1) == '\n' { strong = false }
+        let row = if i >= b.scroll && i - b.scroll < rows { Option.Some(first + i - b.scroll) } else { Option<u64>.None }
+        paint_line(mut g, x, row, text, line, mut strong, c)
+    }
+    let last = b.scroll + rows
+    if lines.len() > last {
+        let _ = terminal.put_str_clipped(mut g, x, y + h - 1, w, "↓ ${plural(lines.len() - last, "more line", "more lines")}", pen(c.muted, c.surface))
+    } else if first + lines.len() + 2 < y + h {
+        let below = first + lines.len() + 1
+        paint_paper(mut g, terminal.rect(area.x.to_u64(), below, area.w.to_u64(), y + h - below), c)
+    }
+}
+
+priv fn paint_paper(mut g: terminal.Grid, area: ui.tokens.Area, c: Colors) {
+    dither(mut g, area, pen(c.line, c.surface)) { _, v => 0.22 * v }
+}
+
+/// Draws one wrapped line at `row`, with headings and `**strong**` words in bold. `strong` carries over a wrap.
+priv fn paint_line(mut g: terminal.Grid, x: u64, row: Option<u64>, text: str, line: ui.tokens.TextLine, mut strong: bool, c: Colors) {
+    let content: view str = text[line.start..line.end]
+    let speaker: u64 = if content.starts_with("User: ") { 5 } else if content.starts_with("Assistant: ") { 10 } else { 0 }
+    let heading = content.starts_with("#")
+    let at = line.start
+    if heading { while at < line.end && (text.byte(at) == '#' || text.byte(at) == ' ') { at += 1 } }
+    let col = x
+    while at < line.end {
+        let mark = std.num.min(text.find_from("**", at) ?? line.end, line.end)
+        if row is .Some(y) {
+            let style = if strong || heading { bold(c.ink, c.surface) } else { pen(c.ink, c.surface) }
+            col = terminal.put_str_range(mut g, col, y, line.end - at, text, at, mark, style)
+        }
+        if mark + 2 > line.end { break }
+        strong = !strong
+        at = mark + 2
+    }
+    if speaker > 0 && row is .Some(y) {
+        let _ = terminal.put_str_range(mut g, x, y, speaker, text, line.start, line.start + speaker, bold(c.accent, c.surface))
+    }
+}
+
+priv fn paint_footer(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
+    let (w, y) = (g.cols, g.rows - 1)
+    terminal.hline(mut g, 0, y - 1, w, .Single, pen(c.line, c.surface))
+    if !b.notice.is_empty() {
+        let _ = terminal.put_str_fit(mut g, 2, y, w - 3, terminal.sanitize(b.notice), pen(c.danger, c.surface), .Right)
+        return
+    }
+    let x: u64 = 2
+    if b.confirming { x = terminal.put_str(mut g, x, y, "Forget this memory for good?", bold(go, c.surface)) + 3 }
+    let keys: Vec<(str, str)> = if b.confirming {
+        [("y", "forget"), ("esc", "keep")]
+    } else if b.typing {
+        [("enter", "done"), ("esc", "clear")]
+    } else {
+        [("↑↓", "move"), ("←→", "project"), ("f", if b.facts_only { "all" } else { "facts" }), ("/", "search"), ("x", "forget"), ("space", "scroll"), ("q", "quit")]
+    }
+    for (key, does) in keys {
+        if x + key.str_width() + does.str_width() + 3 > w { break }
+        x = terminal.put_str(mut g, x, y, " $key ", pen(if b.confirming { go } else { c.ink }, c.raised))
+        x = terminal.put_str(mut g, x + 1, y, does, pen(c.muted, c.surface)) + 3
+    }
+}
+
+/// Opens the browser and stays in it until the user quits.
+pub fn browse() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
+    let everything = Scope { project: "", all: true, limit: BROWSED, min_cosine: 0.0 }
+    let b = Browser.new(list_memories(db_path()?, everything, "")?)
+    let engine = Engine.open(model_dir()?)?
+    defer Engine.close(move engine)
+    // Without mouse reports the terminal's own text selection keeps working.
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { fail Fault { message: "browse needs a terminal; use list instead" } }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    // The terminal says whether its background is light.
+    screen.look.ground.follow = true
+    let frame: u64 = 0
+    loop {
+        frame += 1
+        paint(mut screen.grid, mut b, if screen.look.theme is .Light { LIGHT } else { DARK })
+        let bytes = screen.present(frame)
+        if !host.show(mut screen, bytes) { return }
+
+        let input: [u8; 4096] = [0; 4096]
+        let got = host.read(screen.wait_deadline(0), mut input)
+        if got < 0 { return }
+        screen.keys_from_host(host)
+        let search = false
+        loop {
+            let ask: Ask = match screen.read_event(input[..got.to_u64()]) {
+                .None => break
+                .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .Nothing } else { b.on_key(code, mods) }
+                .Paste { span } => b.on_paste(std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                _ => .Nothing
+            }
+            match ask {
+                .Nothing => ()
+                .Search => { search = true }
+                .Quit => return
+                .Forget => if b.open_memory() is .Some(place) {
+                    match try { forget(db_path()?, [b.memories[place].id])? } {
+                        .Ok(_) => b.remove_open()
+                        .Err(e) => { b.notice = e.message }
+                    }
+                }
+            }
+        }
+        // Once per read: a pasted query is one search.
+        if search {
+            match try search_ids(engine, b) {
+                .Ok(ids) => b.show_found(ids)
+                .Err(e) => { b.notice = e.message }
+            }
+        }
+    }
+}
+
+priv fn search_ids(engine: Engine, b: Browser) -> Vec<i64> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Fault } {
+    let p: view Project = b.projects[b.project]
+    let scope = Scope { project: p.name.clone(), all: p.all, limit: FOUND, min_cosine: min_cosine()? }
+    [h.id for h in recall(db_path()?, engine, scope, b.query)?]
+}

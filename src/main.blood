@@ -7,6 +7,8 @@ priv const MAX_INPUT_BYTES: u64 = 16_777_216
 @derive(Copy, std.Eq, std.Show, cli.Value)
 priv enum Kind { Fact, Turn }
 
+priv fn Kind.name(k: Kind) -> str { if k == Kind.Fact { "fact" } else { "turn" } }
+
 @derive(cli.Command)
 @cli.Command(name: "bcell", about: "Long-term memory for AI agents")
 priv enum Cli {
@@ -25,6 +27,14 @@ priv enum Cli {
         @cli.Command(default: "0", value_name: "N", help: "Print null when QUERY has fewer words, common ones aside") min_words: u64
         @cli.Command(positional: true, value_name: "QUERY", help: "Query; omitted or - reads standard input") query: Option<str>
     }
+    @cli.Command(help: "Print the newest memories")
+    List {
+        @cli.Command(value_name: "P", help: "Only this project and the global memories (default: every project)") project: Option<str>
+        @cli.Command(default: "fact", help: "Which memories") kind: Kind
+        @cli.Command(default: "100", value_name: "N", help: "Most memories to print") limit: u64
+    }
+    @cli.Command(help: "Read, search and delete memories in the terminal")
+    Browse
     @cli.Command(help: "Delete memories")
     Forget {
         @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
@@ -118,13 +128,13 @@ priv fn text_or_stdin(arg: Option<str>) -> str needs { std.sys.Stdio } fails { F
 
 priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 
-priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
     match move command {
         .Retain { project, kind, source, text } => {
             let input = text_or_stdin(text)?
             let origin = Origin {
                 project: project ?? ""
-                kind: if kind == Kind.Fact { "fact" } else { "turn" }
+                kind: kind.name()
                 source: source ?? ""
                 created_at: now_seconds()
             }
@@ -139,6 +149,15 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             defer Engine.close(move engine)
             let scope = Scope { project: project ?? "", all, limit, min_cosine: min_cosine()? }
             std.json.encode(recall(db_path()?, engine, scope, input)?)
+        }
+        .List { project, kind, limit } => {
+            let all = project is .None
+            let scope = Scope { project: project ?? "", all, limit, min_cosine: 0.0 }
+            std.json.encode(list_memories(db_path()?, scope, kind.name())?)
+        }
+        .Browse => {
+            browse()?
+            ""
         }
         .Forget { id, more } => {
             let ids: Vec<i64> = [id]
@@ -350,7 +369,7 @@ priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
         try {
             let out = run(cli.parse_versioned<Cli>("", VERSION, std.os.args())?)?
             if !out.is_empty() { std.sys.Stdio.write_out("$out\n")? }

@@ -54,6 +54,10 @@ expect "move, except a text already there" "$(./bcell move --project demo "$segr
 expect "a moved memory is recalled in its new project" "$(./bcell recall --project demo "segreto")" "Segreto"
 expect "a moved memory keeps out copies" "$(retain demo "Segreto di un altro progetto.")" '"stored":0,"duplicates":1'
 
+expect "list shows facts, newest first" "$(./bcell list --project facts | json '[h["text"][-5:] for h in x]')" "['0,84.', 'lina.', '0,80.']"
+expect "list --kind turn --limit" "$(./bcell list --kind turn --limit 1 | json 'len(x), x[0]["kind"]')" "(1, 'turn')"
+expect "browse without a terminal" "$(./bcell browse 2>&1 </dev/null | cat)" "needs a terminal"
+
 for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done
 wait
 expect "concurrent writers" "$(./bcell stats)" '"busy":6'

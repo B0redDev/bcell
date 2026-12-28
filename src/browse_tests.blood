@@ -1,0 +1,114 @@
+namespace bcell
+
+priv fn memory(id: i64, project: str, kind: str, text: str) -> Hit {
+    Hit { id, score: 0.0, cosine: 0.0, project: project.clone(), kind: kind.clone(), source: "", created_at: 1_798_000_000, text: text.clone() }
+}
+
+priv fn sample() -> Browser {
+    Browser.new([
+        memory(5, "clot", "fact", "Clot usa Blood 0.0.25.")
+        memory(4, "clot", "turn", "User: quanto dura la cache?\n\nAssistant: Dura **dieci minuti**.")
+        memory(3, "hemog", "turn", "## Card nuove\nSono pronte.")
+        memory(2, "hemog", "fact", "hemog esce su npm.")
+        memory(1, "", "fact", "Matteo vuole risposte brevi.")
+    ])
+}
+
+priv fn listed(b: Browser) -> Vec<i64> { [b.memories[i].id for i in b.shown] }
+
+priv fn press(mut b: Browser, keys: str) -> Ask {
+    let ask: Ask = .Nothing
+    for c in keys.chars() { ask = b.on_key(c, 0) }
+    ask
+}
+
+priv fn grid_text(g: terminal.Grid) -> str {
+    let out = ""
+    for i in 0..g.cols * g.rows {
+        std.text.push_scalar(mut out, terminal.unpack_glyph(g.next_a[i]))
+        if (i + 1) % g.cols == 0 { out.push("\n") }
+    }
+    out
+}
+
+test "the browser opens on the facts and f shows every memory" {
+    let b = sample()
+    assert listed(b) == [5, 2, 1]
+    assert [p.label.clone() for p in b.projects] == ["everything", "global", "clot", "hemog"]
+    assert press(mut b, "f") == .Nothing
+    assert listed(b) == [5, 4, 3, 2, 1]
+}
+
+test "a project stays open when the kind changes and wraps around at the ends" {
+    let b = sample()
+    let _ = b.on_key(terminal.KEY_LEFT, 0)
+    assert b.projects[b.project].label == "hemog" && listed(b) == [2]
+    let _ = press(mut b, "f")
+    assert b.projects[b.project].label == "hemog" && listed(b) == [3, 2]
+    for _ in 0..b.projects.len() { let _ = b.on_key(terminal.KEY_TAB, 0) }
+    assert b.projects[b.project].label == "hemog"
+}
+
+test "only y after x forgets, and the list closes over the gap" {
+    let b = sample()
+    assert press(mut b, "jxn") == .Nothing && !b.confirming
+    assert press(mut b, "xq") == .Nothing
+    assert press(mut b, "xy") == .Forget
+    b.remove_open()
+    assert listed(b) == [5, 1] && b.cursor == 1 && b.projects[0].count == 2
+    let _ = press(mut b, "f")
+    assert listed(b) == [5, 4, 3, 1]
+}
+
+test "search takes letters, not commands, and keeps the ranking" {
+    let b = sample()
+    assert press(mut b, "/xqè") == .Search && b.query == "xqè"
+    assert b.on_key(terminal.KEY_BACKSPACE, 0) == .Search && b.query == "xq"
+    b.show_found([1, 3, 99, 5])
+    assert listed(b) == [1, 5]
+    assert b.on_paste("\n") == .Search && b.query == "xq "
+    b.query = "NPM"
+    b.show_found([5])
+    assert listed(b) == [5, 2]
+    assert b.on_key(terminal.KEY_ESCAPE, 0) == .Nothing && b.query.is_empty() && !b.typing
+    assert listed(b) == [5, 2, 1]
+    assert b.on_paste("xy") == .Nothing && b.query.is_empty()
+    assert b.on_key(terminal.KEY_ESCAPE, 0) == .Quit
+}
+
+test "a headline skips tables and marks, and a text of only a table keeps it" {
+    assert headline("| A | B |\n|---|---|\n\n## **Da** sapere\n- x") == "Da sapere"
+    assert headline("Assistant: - `uno`") == "uno"
+    assert headline("| A | B |") == "| A | B |"
+}
+
+test "every window size paints, and the wide one shows list and text" {
+    let b = sample()
+    let _ = press(mut b, "fj")
+    let sizes: Vec<(u64, u64)> = [(1, 1), (39, 40), (40, 18), (76, 18), (80, 24), (104, 18), (300, 90)]
+    for (w, h) in sizes {
+        let g = terminal.new_grid(w, h)
+        paint(mut g, mut b, DARK)
+    }
+    let small = terminal.new_grid(80, 24)
+    paint(mut small, mut b, DARK)
+    assert grid_text(small).contains("Assistant: Dura dieci minuti.")
+    let g = terminal.new_grid(120, 30)
+    paint(mut g, mut b, LIGHT)
+    let screen = grid_text(g)
+    for part in ["5 memories, 3 facts", "quanto dura la cache?", "Assistant: Dura dieci minuti.", "Card nuove", "Conversation, 2026-"] { assert screen.contains(part) }
+    assert !screen.contains("**")
+}
+
+test "an empty store and a hostile text paint" {
+    let g = terminal.new_grid(120, 30)
+    let none = Browser.new([])
+    let _ = press(mut none, "jx ")
+    assert !none.confirming
+    paint(mut g, mut none, DARK)
+    assert grid_text(g).contains("No facts here yet")
+    let odd = Browser.new([memory(1, "🙂 progetto dal nome lunghissimo che non sta", "fact", "\u{1b}[2J** aperto\n\n${"parola".repeat(400)}\n")])
+    for _ in 0..200 { let _ = press(mut odd, " ") }
+    paint(mut g, mut odd, DARK)
+    assert odd.scroll < 60
+}
