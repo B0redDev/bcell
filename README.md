@@ -7,6 +7,8 @@ bcell stores the text you give it word for word. To recall, it ranks memories by
 (the [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model, run in the same process),
 then merges the two rankings. A question in one language finds an answer written in another.
 
+![bcell browse: projects on the left, facts in the middle, the open one on the right](docs/browse.png)
+
 ## Install
 
 Linux x86-64 with AVX2. You need Blood 0.0.25, Clang 16 or newer, and `curl`.
@@ -51,12 +53,14 @@ It serves the tools `recall`, `retain` and `forget` over stdio.
 
 ## Commands
 
-Each command prints one JSON value. `TEXT` and `QUERY` come from standard input when omitted or `-`.
+Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from standard input when omitted or `-`.
 
 | Command | What it does |
 |---|---|
 | `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
 | `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`. |
+| `list [--project P] [--kind fact\|turn] [--limit N]` | Prints the newest facts, or conversations with `--kind turn`. With a project, only its own and the global ones. |
+| `browse` | Opens the browser below, to read, search and delete memories. |
 | `forget ID...` | Deletes memories. |
 | `move [--project P] ID...` | Gives memories to another project, or to every project. |
 | `show ID` | Prints one memory. |
@@ -66,6 +70,9 @@ Each command prints one JSON value. `TEXT` and `QUERY` come from standard input 
 | `model prepare` | Compiles `tokenizer.json`; `fetch-model.sh` runs it. |
 | `import-mnemopi DIR` | Imports the conversations of omp's Mnemopi backend. |
 | `mcp` | Serves MCP on standard input and output. |
+
+`bcell browse` opens on the facts, what your agents take as true, so you can delete the wrong ones: `x`, then `y`.
+`f` switches to every memory, `←` and `→` change the project, `/` searches by words or meaning, and `q` quits.
 
 ## Speed
 
