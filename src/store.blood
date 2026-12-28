@@ -12,6 +12,9 @@ priv const RANK_OFFSET: f64 = 60.0
 /// Cosine under which a passage is unrelated; e5 scores even unrelated texts up to about 0.83.
 pub const MIN_COSINE: f64 = 0.84
 
+priv const OPEN_PROJECT_MARGIN: f64 = 0.04
+priv const NAMED_PROJECT_MARGIN: f64 = 0.02
+
 /// Cosine from which two facts may be about the same thing. It cannot tell an update from a sibling
 /// ("Clot uses Blood" and "bcell uses Blood" score 0.98), so the caller decides what to forget.
 priv const SIMILAR_COSINE: f64 = 0.86
@@ -329,9 +332,13 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
         lexical_scores(mut store.db, terms)?.for_each { id, found =>
             if found.terms >= needed && cosines.lookup(id) is .Some(r) { lexical.push(Scored { value: found.bm25, ..r }) }
         }
-        rows.retain { r => r.value >= scope.min_cosine }
+        let margins = fact_margins(mut store.db, scope, query)?
+        rows.retain { r => r.value >= scope.min_cosine - (margins.lookup(r.id) ?? 0.0) }
         let hits: Vec<Hit> = []
-        for best in facts_first(fuse([move lexical, move rows]), scope.limit) {
+        // Ranked apart: a busy project has more turns than candidates, and they would push its facts out.
+        let facts = fuse([[r for r in lexical if r.fact], [r for r in rows if r.fact]])
+        let turns = fuse([[r for r in lexical if !r.fact], [r for r in rows if !r.fact]])
+        for best in facts_first(facts, turns, scope.limit) {
             let .Some(dense) = cosines.get_view(best.id) else { continue }
             if load_hit(mut store.db, best.id, best.value, dense.value)? is .Some(hit) { hits.push(hit) }
         }
@@ -339,15 +346,45 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
     } catch { e => fail db_fault(e) }
 }
 
-/// The first `limit` rows of `ranked`, led by facts that take at most half of them.
-priv fn facts_first(ranked: [Scored], limit: u64) -> Vec<Scored> {
-    let out: Vec<Scored> = [r for r in ranked if r.fact]
-    out.truncate((limit + 1) / 2)
-    let led = out.len()
-    for r in ranked {
-        if out.len() >= limit { break }
-        if !out[..led].any({ f => f.id == r.id }) { out.push(r) }
+/// How far under the threshold a fact may be: more in the project the recall is for, less in one `query` names,
+/// because a name can also be a common word.
+priv fn fact_margins(mut db: bsqlite.Database, scope: Scope, query: str) -> Map<i64, f64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, f64> = Map.new()
+    let rows = db.query("SELECT id, project FROM memory WHERE kind = 'fact' AND project <> ''")?
+    for r in 0..rows.len() {
+        let project = text_cell(rows, r, 1)
+        if !scope.all && project == scope.project {
+            out.insert(int_cell(rows, r, 0), OPEN_PROJECT_MARGIN)
+        } else if names_project(query, project) {
+            out.insert(int_cell(rows, r, 0), NAMED_PROJECT_MARGIN)
+        }
     }
+    out
+}
+
+/// Whether `query` holds `project` as a whole name: "polaris-player" does not name "polaris".
+priv fn names_project(query: str, project: str) -> bool {
+    let text = std.text.ascii_lower_str(query)
+    let name = std.text.ascii_lower_str(project)
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(name, from) ?? text.len()
+        if at == text.len() { return false }
+        let end = at + name.len()
+        if (at == 0 || !is_name_byte(text.byte(at - 1))) && (end == text.len() || !is_name_byte(text.byte(end))) { return true }
+        from = end
+    }
+}
+
+@inline
+priv fn is_name_byte(b: u8) -> bool { b == '-' || is_term_byte(b) }
+
+/// At most `limit` rows, led by facts that take at most half of them while there are turns to show.
+priv fn facts_first(facts: [Scored], turns: [Scored], limit: u64) -> Vec<Scored> {
+    let spare = limit - std.num.min(limit, turns.len())
+    let led = std.num.min(facts.len(), std.num.max((limit + 1) / 2, spare))
+    let out: Vec<Scored> = [r for r in facts[..led]]
+    for r in turns[..std.num.min(turns.len(), limit - led)] { out.push(r) }
     out
 }
 

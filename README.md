@@ -89,7 +89,8 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
   only for word search.
 - Recall compares the query with every memory in scope, which stays fast up to about 200,000 passages.
 - Memories with a cosine under 0.84 count as unrelated unless they share two words with the query, or its only word.
-  Common Italian and English words, such as "della" or "with", don't count as shared.
+  Common Italian and English words, such as "della" or "with", don't count as shared. Facts pass at 0.80 in the
+  project you recall for, and at 0.82 when the query names their project.
 - Text is expected in Unicode NFC, the form keyboards and editors produce.
 
 ## Development
