@@ -79,6 +79,38 @@ retain race "Seconda memoria della gara di scrittura." >/dev/null &
 wait
 expect "concurrent creation" "$(./bcell stats)" '"memories":2'
 
+repo="$BCELL_HOME/work/Aurora"
+mkdir -p "$repo/src" "$BCELL_HOME/work/plain" && git init -q "$repo"
+hook() { # session event cwd field value
+  python3 -c 'import json, sys; s, e, c, k, v = sys.argv[1:]; print(json.dumps({"session_id": s, "hook_event_name": e, "cwd": c, k: v, "transcript_path": None}))' "$@" | ./bcell hook
+}
+context() { json 'x["hookSpecificOutput"]["additionalContext"] if x else "nothing"'; }
+retain aurora "Il deploy di Aurora si fa il giovedì mattina." >/dev/null
+retain other "Il deploy di Zefiro si fa il lunedì mattina." >/dev/null
+ask="in che giorno facciamo il deploy di produzione?"
+expect "hook: a short prompt recalls nothing" "$(hook s1 UserPromptSubmit "$repo/src" prompt "ciao" | context)" "nothing"
+got=$(hook s1 UserPromptSubmit "$repo/src" prompt "$ask" | context)
+expect "hook: the first long prompt gets its project's memories" "$got" "giovedì"
+[[ "$got" != *lunedì* ]] || fail "hook project" "a row of other leaked"
+expect "hook: the same prompt sent again gets them again" "$(hook s1 UserPromptSubmit "$repo/src" prompt "$ask" | context)" "giovedì"
+expect "hook: a later prompt does not" "$(hook s1 UserPromptSubmit "$repo/src" prompt "e in che giorno chiudiamo le modifiche al codice?" | context)" "nothing"
+expect "hook: outside a repository every project is searched" "$(hook s2 UserPromptSubmit "$BCELL_HOME/work/plain" prompt "$ask" | context)" "lunedì"
+expect "hook: the end of a turn answers with JSON" "$(hook s1 Stop "$repo" last_assistant_message "Il mercoledì a mezzogiorno, così resta il pomeriggio per le prove.")" "{}"
+expect "hook: the turn is saved in its project" "$(./bcell list --project aurora --kind turn | json 'x[0]["project"], x[0]["source"], x[0]["text"]')" "('aurora', 's1', 'User: e in che giorno chiudiamo le modifiche al codice?"
+hook s3 Stop "$repo" last_assistant_message "Una risposta lunga abbastanza da salvare, ma senza la domanda da cui nasce la conversazione." >/dev/null
+expect "hook: a turn without its question is not saved" "$(./bcell list --kind turn | json '[h for h in x if h["source"] == "s3"]')" "[]"
+status=0; echo "not json" | ./bcell hook 2>/dev/null || status=$?
+expect "hook: a failure never blocks the prompt" "$status" "1"
+
+mcp_repo=$(cd "$repo/src" && printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"retain","arguments":{"text":"Aurora usa PostgreSQL 18."}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"recall","arguments":{"query":"in che giorno facciamo il deploy?"}}}' | "$OLDPWD/bcell" mcp)
+expect "mcp: a fact goes to the repository of the session" "$(./bcell list --project aurora | json '[h["project"] for h in x if "PostgreSQL" in h["text"]]')" "['aurora']"
+[[ "$mcp_repo" == *giovedì* && "$mcp_repo" != *lunedì* ]] || fail "mcp project" "$mcp_repo"
+echo "ok   mcp: recall searches the repository of the session"
+
 mcp=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \

@@ -63,6 +63,8 @@ priv enum Cli {
     Model(ModelCli)
     @cli.Command(help: "Import the memories of omp's Mnemopi backend")
     ImportMnemopi { @cli.Command(positional: true, value_name: "DIR", help: "Its data directory") dir: str }
+    @cli.Command(help: "Answer an event of Claude Code or Codex, read from standard input")
+    Hook
     @cli.Command(help: "Serve MCP on standard input and output")
     Mcp
 }
@@ -195,6 +197,7 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
         .Bench => std.json.encode(bench()?)
         .Model(.Prepare) => std.json.encode(prepare(model_dir()?)?)
         .ImportMnemopi { dir } => std.json.encode(import_mnemopi(dir)?)
+        .Hook => answer_hook(text_or_stdin(.None)?)?
         .Mcp => {
             serve_mcp()?
             ""
@@ -307,12 +310,12 @@ priv fn tools() -> mcp.Catalog fails { mcp.Error } {
         mcp.Tool.new(
             "recall",
             "Search long-term memory for facts and past conversations.",
-            mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"project":{"type":"string","description":"Search this project and the global memories; omitted: global only"},"limit":{"type":"integer","minimum":1}},"required":["query"]}"#)?,
+            mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"project":{"type":"string","description":"Search this project and the global memories; omitted: the repository of this session, or every project outside one"},"limit":{"type":"integer","minimum":1}},"required":["query"]}"#)?,
         )
         mcp.Tool.new(
             "retain",
             "Store one durable fact (a decision, a preference, a project detail) as a sentence that makes sense on its own. Returns similar older facts: forget the ones the new fact makes outdated.",
-            mcp.Schema.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"string","description":"Omitted: every project sees it"}},"required":["text"]}"#)?,
+            mcp.Schema.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"string","description":"Omitted: the repository of this session. Empty: every project sees it"}},"required":["text"]}"#)?,
         )
         mcp.Tool.new(
             "forget",
@@ -322,17 +325,25 @@ priv fn tools() -> mcp.Catalog fails { mcp.Error } {
     ])?
 }
 
+/// The folder the client started this server in.
+priv fn working_dir() -> str needs { std.sys.Fs } fails { Fault } { std.sys.Fs.resolve(".") catch { e => fail io_fault(e) } }
+
 priv fn call_tool(call: mcp.Tool.Call, engine: Engine) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     try {
         match call.name {
             "recall" => {
                 let args = call.decode<RecallArgs>()?
-                let scope = Scope { project: args.project ?? "", all: false, limit: args.limit ?? 8, min_cosine: min_cosine()? }
+                let limit = args.limit ?? 8
+                let scope = match args.project {
+                    .Some(project) => Scope { project: project.clone(), all: false, limit, min_cosine: min_cosine()? }
+                    .None => scope_of(working_dir()?, limit)?
+                }
                 std.json.encode(recall(db_path()?, engine, scope, args.query)?)
             }
             "retain" => {
                 let args = call.decode<RetainArgs>()?
-                let origin = Origin { project: args.project ?? "", kind: "fact", source: "mcp", created_at: now_seconds() }
+                let project = match args.project { .Some(name) => name.clone(), .None => repository_of(working_dir()?)? ?? "" }
+                let origin = Origin { project, kind: "fact", source: "mcp", created_at: now_seconds() }
                 std.json.encode(retain(db_path()?, engine, origin, args.text)?)
             }
             "forget" => std.json.encode(Forgotten { deleted: forget(db_path()?, [call.decode<ForgetArgs>()?.id])? })

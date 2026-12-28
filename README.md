@@ -43,13 +43,35 @@ ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
 A project is the name of the git repository, shared by its worktrees. In a folder that holds repositories, a turn
 belongs to the one its tool calls work on, and recall searches every project.
 
-### Any MCP client
+### Claude Code and Codex
 
-```sh
-claude mcp add bcell -- bcell mcp
+Both run a command when you send a prompt and when the agent has answered. `bcell hook` gives the first real prompt of a
+session its memories and saves each finished turn. Put this in `~/.claude/settings.json` for Claude Code, or in
+`~/.codex/hooks.json` for Codex, which then asks you to trust it with `/hooks`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bcell hook", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "BLOOD_THREADS=2 bcell hook", "timeout": 30 }] }]
+  }
+}
 ```
 
-It serves the tools `recall`, `retain` and `forget` over stdio.
+Don't make the `Stop` hook `async`: a session that closes right after its answer would lose the turn.
+
+For the tools to search, save and delete memories, add the MCP server:
+
+```sh
+claude mcp add --scope user bcell -- bcell mcp
+codex mcp add bcell -- bcell mcp
+```
+
+### Any MCP client
+
+`bcell mcp` serves the tools `recall`, `retain` and `forget` over stdio. Without a project, they use the git repository
+of the folder the client started the server in. Outside one, `recall` searches every project and `retain` stores a
+memory every project sees.
 
 ## Commands
 
@@ -69,6 +91,7 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 | `bench` | Times the encoder. |
 | `model prepare` | Compiles `tokenizer.json`; `fetch-model.sh` runs it. |
 | `import-mnemopi DIR` | Imports the conversations of omp's Mnemopi backend. |
+| `hook` | Answers an event of Claude Code or Codex, read from standard input. |
 | `mcp` | Serves MCP on standard input and output. |
 
 `bcell browse` opens on the facts, what your agents take as true, so you can delete the wrong ones: `x`, then `y`.
@@ -103,6 +126,9 @@ tests/e2e.sh                  # the built binary, command line and MCP
 ```
 
 `tools/golden.py` regenerates the reference values.
+
+`tools/quality.py` measures recall on a frozen copy of your own memories, with questions you write: run it before and
+after a change of the search. Its first lines say how.
 
 ## License
 

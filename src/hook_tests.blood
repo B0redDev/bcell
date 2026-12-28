@@ -1,0 +1,28 @@
+namespace bcell
+
+test "a worktree and a folder inside it belong to the main checkout" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let main = dir.join("Aurora")?
+        let tree = dir.join("trees/fix-1")?
+        std.sys.Fs.make_dir_all("$main/.git/worktrees/fix-1")?
+        std.sys.Fs.make_dir_all("$main/src/deep")?
+        std.sys.Fs.make_dir_all("$tree/src")?
+        std.sys.write_text("$tree/.git", "gitdir: $main/.git/worktrees/fix-1\n")?
+        assert repository_of(main)? is .Some(name) && name == "aurora"
+        assert repository_of("$main/src/deep")? is .Some(name) && name == "aurora"
+        assert repository_of("$tree/src")? is .Some(name) && name == "aurora"
+        std.sys.write_text("$tree/.git", "gitdir: ../../Aurora/.git/worktrees/fix-1\n")?
+        assert repository_of(tree)? is .Some(name) && name == "aurora"
+        // A submodule is a repository of its own.
+        std.sys.write_text("$tree/.git", "gitdir: ../.git/modules/fix-1\n")?
+        assert repository_of(tree)? is .Some(name) && name == "fix-1"
+        assert repository_of(dir.join("trees")?)? is .None
+    }
+}
+
+test "events of both agents are read, with their other fields and nulls" {
+    let e = std.json.decode<HookEvent>(r#"{"session_id":"a","transcript_path":null,"cwd":"/x","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":null,"turn_id":"t"}"#)?
+    assert e.hook_event_name == "Stop" && e.prompt is .None && e.last_assistant_message is .None
+}
