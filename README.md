@@ -12,7 +12,7 @@ merges the two rankings. A question in one language finds an answer written in a
 
 ## Install
 
-Linux x86-64 with AVX2. You need Blood 0.0.25, Clang 16 or newer, and `curl`.
+Linux x86-64 with AVX2, or macOS 15 on Apple silicon. You need Blood 0.0.25, Clang 16 or newer, and `curl`.
 
 ```sh
 git clone https://github.com/B0redDev/bcell && cd bcell
@@ -44,6 +44,9 @@ From then on every change goes to the hub in the background, along with what cha
 a session. Each computer keeps a full copy and searches that, so nothing waits for the network, and changes made offline
 go with the next sync. When two computers change the same memory, the later change wins. Agents on the hub use the same
 database directly.
+
+Syncs run in the background, so ssh must not ask for anything. If your key wants a password or a touch, make one only for
+bcell and limit it on the hub, in `~/.ssh/authorized_keys`: `restrict,command="bcell merge" ssh-ed25519 …`.
 
 The hub holds the memories unencrypted. It is not a backup: a memory you forget is forgotten everywhere, and restoring
 an old copy of one database does not bring it back. Delete `~/.local/share/bcell/hub` to stop.
