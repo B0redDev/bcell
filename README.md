@@ -127,10 +127,11 @@ Before a text is stored, `[secret]` takes the place of:
 - private keys, and tokens with a known prefix, such as those of OpenAI, Anthropic, GitHub, AWS, Slack and Stripe;
 - the password in a URL such as `postgres://user:password@host`;
 - a value given to a name such as `password`, `token` or `api_key`: `API_KEY=…`, `"password": "…"`, `la password è …`.
-  It must have at least 8 characters, with letters and digits.
+  It must have at least 8 characters, with letters and digits;
+- a word on its own of 16 characters or more that mixes small letters, capitals and at least three digits.
 
-`retain` returns how many it replaced as `masked`. A password made only of letters, or told in other words, is stored:
-don't rely on this to share the database. Memories stored before bcell had this filter stay as they are.
+`retain` returns how many it replaced as `masked`. A password made only of letters, or a short one told in other words,
+is stored: don't rely on this to share the database. Memories stored before bcell had this filter stay as they are.
 
 ## Speed
 
