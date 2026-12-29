@@ -42,5 +42,7 @@ jobs:
           key: model-${{ hashFiles('scripts/fetch-model.sh') }}
       - run: scripts/fetch-model.sh
       - run: blood test
+        env:
+          BLOOD_TEST_TIMEOUT_MS: 120000 # the model takes about 30 s on GitHub's Macs
       - run: bun test omp
       - run: tests/e2e.sh
