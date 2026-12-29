@@ -1,76 +1,57 @@
 # bcell
 
-Long-term memory for AI agents: one native binary, one SQLite file, no server and no API key. Written in
-[Blood](https://github.com/anomalyco/blood).
-
-bcell stores the text you give it word for word, except for [secrets](#secrets). To recall, it ranks memories by shared
-words (BM25) and by meaning (the
-[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model, run in the same process), then
-merges the two rankings. A question in one language finds an answer written in another.
+Long-term memory for coding agents. What you decide in one session, the next one knows: in omp, Claude Code, Codex and
+any MCP client, on every computer you work on.
 
 ![bcell browse: projects on the left, facts in the middle, the open one on the right](docs/browse.png)
 
+- **It remembers by itself.** Every finished turn is saved, and a new session starts with the memories close to its
+  first prompt.
+- **It finds by meaning, not only by words.** "How do we save amounts of money?" finds "Prices are stored in cents".
+- **It stays on your machine.** One native binary, one SQLite file and a small model that runs in the same process: no
+  server and no API key.
+- **It is fast.** A search takes about 30 ms, so your prompt doesn't wait.
+- **It keeps secrets out.** Keys, tokens and passwords are [masked](#secrets) before anything is stored.
+- **It follows you.** Several computers can [share one memory](#several-computers) over ssh.
+
+bcell is written in [Blood](https://github.com/anomalyco/blood), a young language, and is a work in progress itself.
+
 ## Install
 
-Linux x86-64 with AVX2, or macOS 15 on Apple silicon. You need Blood 0.0.25, Clang 16 or newer, and `curl`.
+You need Linux on x86-64 with AVX2, or macOS 15 on Apple silicon, with
+[Blood](https://github.com/anomalyco/blood) 0.0.25, Clang 16 or newer, and `curl`.
 
 ```sh
 git clone https://github.com/B0redDev/bcell && cd bcell
 blood build bcell.main -o bcell
 scripts/fetch-model.sh                      # 490 MB from Hugging Face, checksums verified
-ln -s "$PWD/bcell" ~/.local/bin/bcell
+ln -s "$PWD/bcell" ~/.local/bin/bcell       # any folder on your PATH
 ```
 
-Two environment variables configure it:
-
-| Variable | Default | What it sets |
-|---|---|---|
-| `BCELL_HOME` | `~/.local/share/bcell` | Folder of the database and the model |
-| `BCELL_MIN_COSINE` | `0.84` | Similarity around which a memory counts as related to the query; see [Limits](#limits) |
-
-The first write of each day copies the database to `backup/bcell-YYYY-MM-DD.db` in the same folder, and the last seven
-copies are kept. To go back to one, copy it over `bcell.db`.
-
-### Several computers
-
-One of them, the hub, keeps the memories of all: choose one that is always on and that the others reach by ssh without
-a password. Install bcell there, on the `PATH` of ssh commands, then on each of the others run once:
+Try it:
 
 ```sh
-bcell sync my-server   # its ssh name
+bcell retain --project shop "Prices are stored in cents, as integers."
+bcell recall --project shop "How do we save amounts of money?"
 ```
 
-From then on every change goes to the hub in the background, along with what changed elsewhere, and so does the start of
-a session. Each computer keeps a full copy and searches that, so nothing waits for the network, and changes made offline
-go with the next sync. When two computers change the same memory, the later change wins. Agents on the hub use the same
-database directly.
+Then connect your agent.
 
-Syncs run in the background, so ssh must not ask for anything. If your key wants a password or a touch, make one only for
-bcell and limit it on the hub, in `~/.ssh/authorized_keys`: `restrict,command="bcell merge" ssh-ed25519 …`.
-
-The hub holds the memories unencrypted. It is not a backup: a memory you forget is forgotten everywhere, and restoring
-an old copy of one database does not bring it back. Delete `~/.local/share/bcell/hub` to stop.
+## Connect your agent
 
 ### omp
-
-The extension recalls memories on the first prompt of at least three words, or two in a question, not counting common
-ones such as "della" or "with". A later prompt gets up to two more facts, only if they are clearly about it and new to
-the session. The extension also puts the [pinned facts](#pinned-facts) in the system prompt, saves each finished turn,
-and adds the tools `bcell_recall`, `bcell_retain` and `bcell_forget`:
 
 ```sh
 ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
 ```
 
-A project is the name of the git repository, shared by its worktrees. In a folder that holds repositories, a turn
-belongs to the one its tool calls work on, and recall searches every project.
+This does everything: it recalls, saves each finished turn, and adds the tools `bcell_recall`, `bcell_retain` and
+`bcell_forget`.
 
 ### Claude Code and Codex
 
-Both run a command when a session starts, when you send a prompt and when the agent has answered. `bcell hook` opens the
-session with the [pinned facts](#pinned-facts), gives its first real prompt the memories close to it and later ones the
-facts clearly about them, and saves each finished turn. Put this in `~/.claude/settings.json` for Claude Code, or in
-`~/.codex/hooks.json` for Codex, which then asks you to trust it with `/hooks`:
+Put this in `~/.claude/settings.json` for Claude Code, or in `~/.codex/hooks.json` for Codex, which then asks you to
+trust it with `/hooks`:
 
 ```json
 {
@@ -84,78 +65,167 @@ facts clearly about them, and saves each finished turn. Put this in `~/.claude/s
 
 Don't make the `Stop` hook `async`: a session that closes right after its answer would lose the turn.
 
-For the tools to search, save and delete memories, add the MCP server:
+The hooks recall and save. For the tools to search, save and delete memories, add the MCP server too:
 
 ```sh
 claude mcp add --scope user bcell -- bcell mcp
 codex mcp add bcell -- bcell mcp
 ```
 
-### Any MCP client
+### Any other MCP client
 
-`bcell mcp` serves the tools `recall`, `retain` and `forget` over stdio. Without a project, they use the git repository
-of the folder the client started the server in. Outside one, `recall` searches every project and `retain` stores a
-memory every project sees.
+`bcell mcp` serves the tools `recall`, `retain` and `forget` over stdio. Without hooks, the agent remembers only what it
+decides to save.
 
-## Commands
+## What it remembers
 
-Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from standard input when omitted or `-`.
+**Facts** are short sentences an agent saves because later sessions need them: a decision, a preference, a detail of the
+project. They come first in every search. **Conversations** are your prompts with their answers, saved as they are.
 
-| Command | What it does |
+Each memory belongs to a **project**, the name of its git repository, which all its worktrees share. A session sees the
+memories of its project and the global ones; outside a repository it sees them all.
+
+When a session gets them:
+
+| When | What |
 |---|---|
-| `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
-| `recall [--project P] [--all] [--follow-up] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--follow-up`, only facts clearly about the query, for the middle of a session. With `--min-words`, a query with fewer words, common ones aside, prints `null`; a question needs one less. |
-| `list [--project P] [--kind fact\|turn] [--pinned] [--limit N]` | Prints the newest facts, conversations with `--kind turn`, or only the pinned facts. With a project, only its own and the global ones. |
-| `browse` | Opens the browser below, to read, search and delete memories. |
-| `repeats [--project P] [--days N]` | Prints the facts you may have had to [repeat](#repeated-facts), with the messages of the last 30 days closest to each. |
-| `forget ID...` | Deletes memories. |
-| `pin ID...`, `unpin ID...` | Gives facts to every session, or stops doing so. |
-| `move [--project P] ID...` | Gives memories to another project, or to every project. |
-| `show ID` | Prints one memory. |
-| `sync [HOST]` | Exchanges changes with the [hub](#several-computers). |
-| `merge` | Answers another computer's `sync`, on the hub. |
-| `stats` | Counts memories per project, and says when the last sync was. |
-| `tokenize TEXT`, `embed [--query] TEXT` | Print token ids, or the 384 numbers of the vector. |
-| `bench` | Times the encoder. |
-| `model prepare` | Compiles `tokenizer.json`; `fetch-model.sh` runs it. |
-| `import-mnemopi DIR` | Imports the conversations of omp's Mnemopi backend. |
-| `hook` | Answers an event of Claude Code or Codex, read from standard input. |
-| `mcp` | Serves MCP on standard input and output. |
+| At the start | The [pinned facts](#pinned-facts) |
+| First prompt of at least three words, or two in a question | The five closest memories |
+| Later prompts | Up to two facts, only if clearly about the prompt and new to the session |
+| Whenever the agent asks | What it searches for, with its tools |
 
-`bcell browse` opens on the facts, what your agents take as true, so you can delete the wrong ones: `x`, then `y`.
-`p` pins or unpins a fact, `f` switches to every memory, `←` and `→` change the project, `/` searches by words or
-meaning, and `q` quits.
+Common words such as "with" or "della" don't count as words of a prompt.
 
-## Pinned facts
+### Reading and correcting it
 
-Recall brings a fact only when the prompt is close to it. A pinned fact opens every session of its project, or every
-session at all if it has no project. In omp, Claude Code and Codex it also outlives a compaction.
+Your agents take facts as true, so look at them now and then: `bcell browse` opens on them.
 
-Pin what an agent gets wrong when it doesn't know it, such as "never push without asking". One session gets at most
-2000 bytes of pinned facts, counting its project's and the global ones; past that, `pin` fails until you unpin one. A
-session reads them when it starts, so a new pin reaches the next one.
+| Key | What it does |
+|---|---|
+| `/` | Searches by words or meaning |
+| `←` `→` | Changes project |
+| `f` | Switches between the facts and every memory |
+| `p` | Pins or unpins a fact |
+| `x`, then `y` | Deletes a memory |
+| `q` | Quits |
 
-## Repeated facts
+### Pinned facts
 
-A fact you keep telling your agents is one they don't get in time. Ask an agent to run `bcell repeats` and tell you
-which ones those are. For each fact it names up to ten of your messages, from sessions that began after the fact was
-saved. They are the closest in meaning, not proof: most only share the topic, so the agent has to read them. Then pin
-the fact, or write it more clearly if it is pinned already.
+A search brings a fact only when the prompt is close to it. Pin the ones that must always be there, such as "never push
+without asking": they open every session of their project, or every session at all if they are global, and outlive a
+compaction.
 
-## Secrets
+Press `p` in the browser, run `bcell pin ID`, or ask your agent. One session gets at most 2000 bytes of them; past that,
+`pin` fails until you unpin one. A new pin reaches the sessions that start after it.
+
+### Repeated facts
+
+A fact you keep telling your agents is one they don't get in time. Ask an agent to run `bcell repeats` and tell you which
+ones those are, then pin them, or write them more clearly if they are pinned already.
+
+For each fact the command names up to ten of your messages, from sessions that began after the fact was saved. They are
+the closest in meaning, not proof: most only share the topic, so the agent has to read them.
+
+### Secrets
 
 Before a text is stored, `[secret]` takes the place of:
 
 - private keys, and tokens with a known prefix, such as those of OpenAI, Anthropic, GitHub, AWS, Slack and Stripe;
 - the password in a URL such as `postgres://user:password@host`;
-- a value given to a name such as `password`, `token` or `api_key`: `API_KEY=…`, `"password": "…"`, `la password è …`.
-  It must have at least 8 characters, with letters and digits;
+- a value of at least 8 characters, with letters and digits, given to a name such as `password`, `token` or `api_key`:
+  `API_KEY=…`, `"password": "…"`, `the password is …`;
 - a word on its own of 16 characters or more that mixes small letters, capitals and at least three digits.
 
-`retain` returns how many it replaced as `masked`. A password made only of letters, or a short one told in other words,
-is stored: don't rely on this to share the database. Memories stored before bcell had this filter stay as they are.
+This is a net, not a guarantee: a password made only of letters, or a short one told in other words, is stored.
 
-## Speed
+## Several computers
+
+One of them, the hub, keeps the memories of all: choose one that is always on and that the others reach by ssh. Install
+bcell there, on the `PATH` of ssh commands, then run this once on each of the others:
+
+```sh
+bcell sync my-server   # its ssh name
+```
+
+From then on each computer sends its changes to the hub, and receives those of the others, after every change and at the
+start of a session. This happens in the background. Every computer keeps a full copy and searches that, so nothing waits
+for the network, and changes made offline go with the next sync. When two computers change the same memory, the later
+change wins. Agents on the hub use its database directly.
+
+- **ssh must not ask for anything.** If your key wants a password or a touch, make one only for bcell and limit it on the
+  hub, in `~/.ssh/authorized_keys`: `restrict,command="bcell merge" ssh-ed25519 …`.
+- **The hub holds the memories unencrypted**, like every other copy.
+- **It is not a backup.** A memory you forget is forgotten everywhere.
+- **Update bcell on all of them together.** If their versions cannot talk, `sync` says so and changes nothing.
+
+To stop, delete `~/.local/share/bcell/hub`.
+
+## Commands
+
+Your agents use most of these for you. Each prints one JSON value, except `browse`; a text comes from standard input when
+omitted or `-`. `bcell COMMAND --help` lists the options.
+
+| Command | What it does |
+|---|---|
+| `retain TEXT` | Stores a fact, or a conversation with `--kind turn`. Returns the `similar` older facts, which it may replace, and how many secrets it `masked`. |
+| `recall QUERY` | Finds the closest memories; `--all` searches every project |
+| `list` | Prints the newest facts; `--kind turn` for conversations, `--pinned` for the pinned facts |
+| `browse` | Opens the browser |
+| `show ID` | Prints one memory |
+| `forget ID...` | Deletes memories |
+| `move --project P ID...` | Gives memories to another project, or makes them global without `--project` |
+| `pin ID...`, `unpin ID...` | Gives facts to every session, or stops doing so |
+| `repeats` | Prints the facts you may have had to [repeat](#repeated-facts) |
+| `sync [HOST]` | Exchanges changes with the [hub](#several-computers) |
+| `stats` | Counts memories per project, and says when the last sync was |
+| `import-mnemopi DIR` | Imports the conversations of omp's Mnemopi backend |
+| `hook`, `mcp`, `merge` | Run by Claude Code and Codex, by MCP clients, and by `sync` on the hub |
+| `bench`, `embed`, `tokenize`, `model prepare` | For working on the model |
+
+## Files and settings
+
+Everything is in `~/.local/share/bcell`: the database `bcell.db`, the model, and `backup/`. The first write of each day
+copies the database there, and the last seven copies are kept. To go back to one, copy it over `bcell.db`; with a hub,
+what was deleted since then is deleted again at the next sync.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `BCELL_HOME` | `~/.local/share/bcell` | The folder |
+| `BCELL_MIN_COSINE` | `0.84` | How similar a memory must be to count as related; see [below](#how-it-searches) |
+
+## How it searches
+
+A search ranks memories twice, by shared words (BM25) and by meaning (the
+[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model), and merges the two rankings. Facts
+and conversations are ranked apart, so that many conversations don't push a fact out.
+
+A memory must also pass a threshold, or an unrelated prompt would always bring something. By similarity (cosine), it is:
+
+| Memory | Passes from |
+|---|---|
+| Fact of the project at hand | 0.80 |
+| Fact of a project the query names | 0.82 |
+| Any other fact | 0.84; from 0.822 it comes last, if there is room |
+| Conversation | 0.858 |
+| Any memory that shares at least two words with the query, and 40% of them | 0.822 |
+| Any memory with all the words of the query | any |
+| Fact, for a later prompt of a session | 0.84, and it must share words too: 10% of them, or for a global fact two and 40% |
+
+Rare words weigh more in those percentages.
+
+### Limits
+
+- **Languages.** Questions and memories in the same language work best. Across languages the right memory ranks first, but
+  may stay under the threshold: in a small test, English questions found every Italian fact, and Italian questions half
+  of the English ones.
+- **Long passages.** A text is split into passages of up to 1200 bytes, and the model reads the first 512 tokens of each.
+  The tail of dense code can pass that, and then counts only for word search.
+- **Size.** Every search compares the query with all the memories in scope, which stays fast up to about 200,000
+  passages.
+- **Ids.** An id names a memory on one computer only.
+- **Unicode.** Text is expected in the NFC form, the one keyboards and editors produce.
+
+### Speed
 
 `bcell bench` on a Ryzen 7 9800X3D (8 cores, WSL2), median of 20 runs:
 
@@ -164,35 +234,9 @@ is stored: don't rely on this to share the database. Memories stored before bcel
 | Query, 12 tokens | 6.8 ms |
 | Passage, 256 tokens | 46 ms |
 
-## Limits
-
-- An id names a memory on one computer only.
-- The model reads at most 512 tokens of a passage. Dense code can pass that within 1200 bytes; its tail then counts
-  only for word search.
-- Recall compares the query with every memory in scope, which stays fast up to about 200,000 passages.
-- A memory counts as related from a cosine of 0.84 if it is a fact, 0.858 if it is a conversation. Facts pass at 0.80 in
-  the project you recall for, and at 0.82 when the query names their project; any other fact from 0.822 comes last,
-  when there is room.
-- Sharing words with the query is enough from a cosine of 0.822, if they are at least two and make 40% of its words,
-  where rare words weigh more. A memory with all the words always counts. Common Italian and English words, such as
-  "della" or "with", are ignored.
-- In the middle of a session a fact must pass 0.84 and share words too: 10% of the query's in the project at hand, 40%
-  and at least two if it is global.
-- Text is expected in Unicode NFC, the form keyboards and editors produce.
-
 ## Development
 
-```sh
-blood test --skip-tag model   # no model needed
-blood test --tag model        # token ids and vectors against Hugging Face, from tests/golden.json
-bun test omp                  # which project a turn belongs to
-tests/e2e.sh                  # the built binary, command line and MCP
-```
-
-`tools/golden.py` regenerates the reference values.
-
-`tools/quality.py` measures recall on a frozen copy of your own memories, with questions you write: run it before and
-after a change of the search. Its first lines say how.
+[AGENTS.md](AGENTS.md) says how the code is laid out, what to run and what to watch for, for people as well as agents.
 
 ## License
 
