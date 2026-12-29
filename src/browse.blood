@@ -56,7 +56,7 @@ pub struct Browser {
 
 /// What a key asks for beyond the browser's own state.
 @derive(Copy, std.Eq, std.Show)
-pub enum Ask { Nothing, Search, Forget, Quit }
+pub enum Ask { Nothing, Search, Forget, Pin, Quit }
 
 pub fn Browser.new(move memories: Vec<Hit>) -> Browser {
     let b = Browser {
@@ -71,7 +71,7 @@ pub fn Browser.new(move memories: Vec<Hit>) -> Browser {
 priv fn Browser.count_projects(mut b: Browser) {
     let counts: Map<str, u64> = Map.new()
     for m in b.memories {
-        if !b.facts_only || m.kind == "fact" { counts.insert(m.project.clone(), (counts.lookup(m.project) ?? 0) + 1) }
+        if !b.facts_only || m.kind != "turn" { counts.insert(m.project.clone(), (counts.lookup(m.project) ?? 0) + 1) }
     }
     let total: u64 = 0
     let projects: Vec<Project> = []
@@ -92,7 +92,7 @@ priv fn Browser.count_projects(mut b: Browser) {
 
 priv fn Browser.lists(b: Browser, m: Hit) -> bool {
     let p: view Project = b.projects[b.project]
-    (p.all || m.project == p.name) && (!b.facts_only || m.kind == "fact")
+    (p.all || m.project == p.name) && (!b.facts_only || m.kind != "turn")
 }
 
 /// Lists the memories of the open project, newest first.
@@ -173,6 +173,10 @@ pub fn Browser.on_key(mut b: Browser, code: u32, mods: u8) -> Ask {
     }
     if code == '/' { b.typing = true }
     if code == 'x' || code == terminal.KEY_DELETE { b.confirming = !b.shown.is_empty() }
+    if code == 'p' && b.open_memory() is .Some(place) {
+        if b.memories[place].kind != "turn" { return .Pin }
+        b.notice = "Only facts can be pinned."
+    }
     if code == terminal.KEY_DOWN || code == 'j' { b.move_to(b.cursor + 1) }
     if code == terminal.KEY_UP || code == 'k' { b.move_to(b.cursor - std.num.min(b.cursor, 1)) }
     if code == terminal.KEY_HOME || code == 'g' { b.move_to(0) }
@@ -328,7 +332,7 @@ priv fn paint_header(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
     dither(mut g, terminal.rect(0, 0, w, 4), pen(go, c.surface)) { u, v => 1.0 - std.f64.hypot(1.0 - u, v) / 0.6 }
     let _ = terminal.put_str(mut g, 2, 1, "bcell", bold(c.ink, c.surface))
     let facts: u64 = 0
-    for m in b.memories { if m.kind == "fact" { facts += 1 } }
+    for m in b.memories { if m.kind != "turn" { facts += 1 } }
     let _ = terminal.put_str(mut g, 2, 2, "${plural(b.memories.len(), "memory", "memories")}, ${plural(facts, "fact", "facts")}", pen(c.muted, c.surface))
 
     let open = bold(c.ink, c.surface)
@@ -393,7 +397,7 @@ priv fn paint_list(mut g: terminal.Grid, area: ui.tokens.Area, mut b: Browser, c
         let title = terminal.sanitize(headline(m.text))
         let _ = terminal.put_str_fit(mut g, x + 2, row, if open { room } else { w - 4 }, title, if open { bold(c.ink, ground) } else { pen(c.ink, ground) }, .Right)
         let of = if m.project.is_empty() { "global" } else { m.project.clone() }
-        let mark = if m.kind == "fact" && !b.facts_only { "fact, " } else { "" }
+        let mark = if m.kind == "pinned" { "pinned, " } else if m.kind == "fact" && !b.facts_only { "fact, " } else { "" }
         let _ = terminal.put_str_fit(mut g, x + 2, row + 1, room, "$mark${day_of(m.created_at)}, $of", pen(c.muted, ground), .Right)
     }
 }
@@ -407,7 +411,7 @@ priv fn paint_memory(mut g: terminal.Grid, area: ui.tokens.Area, mut b: Browser,
     }
     let m: view Hit = b.memories[place]
     let label = if m.project.is_empty() { "global" } else { m.project.clone() }
-    let kind = if m.kind == "fact" { "Fact" } else { "Conversation" }
+    let kind = if m.kind == "pinned" { "Pinned fact" } else if m.kind == "fact" { "Fact" } else { "Conversation" }
     // A short space goes to the text.
     let head: u64 = if h < 14 { 1 } else { 6 }
     if head == 1 {
@@ -488,7 +492,7 @@ priv fn paint_footer(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
     } else if b.typing {
         [("enter", "done"), ("esc", "clear")]
     } else {
-        [("↑↓", "move"), ("←→", "project"), ("f", if b.facts_only { "all" } else { "facts" }), ("/", "search"), ("x", "forget"), ("space", "scroll"), ("q", "quit")]
+        [("↑↓", "move"), ("←→", "project"), ("f", if b.facts_only { "all" } else { "facts" }), ("/", "search"), ("p", "pin"), ("x", "forget"), ("space", "scroll"), ("q", "quit")]
     }
     for (key, does) in keys {
         if x + key.str_width() + does.str_width() + 3 > w { break }
@@ -534,6 +538,13 @@ pub fn browse() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks,
                 .Nothing => ()
                 .Search => { search = true }
                 .Quit => return
+                .Pin => if b.open_memory() is .Some(place) {
+                    let on = b.memories[place].kind == "fact"
+                    match try { pin(db_path()?, on, [b.memories[place].id])? } {
+                        .Ok(_) => { b.memories[place].kind = if on { "pinned" } else { "fact" } }
+                        .Err(e) => { b.notice = e.message }
+                    }
+                }
                 .Forget => if b.open_memory() is .Some(place) {
                     match try { forget(db_path()?, [b.memories[place].id])? } {
                         .Ok(_) => b.remove_open()

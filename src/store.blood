@@ -42,11 +42,15 @@ priv const SCHEMA: str = """
     CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
     """
 
+/// Most bytes of pinned facts one session gets, its project's and the global ones together: they cost tokens in every
+/// session, and an agent only heeds a few.
+priv const MAX_PINNED_BYTES: i64 = 2000
+
 /// Where a memory belongs and where it came from.
 pub struct Origin {
     /// Empty for a memory every project sees.
     pub project: str
-    /// `fact` or `turn`.
+    /// `fact`, `pinned` for a fact every session gets, or `turn`.
     pub kind: str
     pub source: str
     /// Unix seconds.
@@ -371,7 +375,7 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
 /// because a name can also be a common word.
 priv fn fact_margins(mut db: bsqlite.Database, scope: Scope, query: str) -> Map<i64, f64> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Map<i64, f64> = Map.new()
-    let rows = db.query("SELECT id, project FROM memory WHERE kind = 'fact' AND project <> ''")?
+    let rows = db.query("SELECT id, project FROM memory WHERE kind <> 'turn' AND project <> ''")?
     for r in 0..rows.len() {
         let project = text_cell(rows, r, 1)
         if !scope.all && project == scope.project {
@@ -432,14 +436,14 @@ priv fn read_hit(rows: bsqlite.RowSet, r: u64, id: i64, score: f64, cosine: f64)
     }
 }
 
-/// The newest `scope.limit` memories in scope, only of `kind` when it is not empty.
+/// The newest `scope.limit` memories in scope, only of `kind` when it is not empty; the facts include the pinned ones.
 pub fn list_memories(path: str, scope: Scope, kind: str) -> Vec<Hit> needs { std.sys.Fs } fails { Fault } {
     if !db_exists(path)? { return [] }
     let store = open_store(path, .Shared)?
     defer close_store(move store)
     try {
         let rows = store.db.query_params(
-            "SELECT project, kind, source, created_at, text, id FROM memory WHERE (?1 OR project = ?2 OR project = '') AND (?3 = '' OR kind = ?3) ORDER BY created_at DESC, id DESC LIMIT ?4",
+            "SELECT project, kind, source, created_at, text, id FROM memory WHERE (?1 OR project = ?2 OR project = '') AND (?3 IN ('', kind) OR ?3 = 'fact' AND kind = 'pinned') ORDER BY created_at DESC, id DESC LIMIT ?4",
             [bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project), bsqlite.OwnedVal.text(kind), .Int(scope.limit.to_i64())],
         )?
         [read_hit(rows, r, int_cell(rows, r, 5), 0.0, 0.0) for r in 0..rows.len()]
@@ -464,7 +468,7 @@ priv fn scan_vectors(mut db: bsqlite.Database, scope: Scope, vec: [f32]) -> Vec<
     // In pages, because bsqlite keeps at most 128 MB of rows per query.
     loop {
         let rows = db.query_params(
-            "SELECT id, created_at, vec, kind = 'fact' FROM memory WHERE id > ?1 AND (?2 OR project = ?3 OR project = '') ORDER BY id LIMIT 8192",
+            "SELECT id, created_at, vec, kind <> 'turn' FROM memory WHERE id > ?1 AND (?2 OR project = ?3 OR project = '') ORDER BY id LIMIT 8192",
             [.Int(after), bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project)],
         )?
         for r in 0..rows.len() {
@@ -559,6 +563,40 @@ pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } 
     deleted
 }
 
+/// Pins the facts named by `ids`, or unpins them, and returns how many changed. Conversations cannot be pinned.
+pub fn pin(path: str, on: bool, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if !db_exists(path)? { return 0 }
+    let (from, to) = if on { ("fact", "pinned") } else { ("pinned", "fact") }
+    let changed: u64 = 0
+    let store = open_writer(path)?
+    defer close_store(move store)
+    try {
+        store.db.transaction_immediate() { mut db =>
+            for id in ids {
+                changed += db.exec_params("UPDATE memory SET kind = ? WHERE id = ? AND kind = ?", [bsqlite.OwnedVal.text(to), .Int(id), bsqlite.OwnedVal.text(from)])?.to_u64()
+            }
+            check_pinned(mut db)?
+        }?
+    } catch {
+        Fault { message } => fail Fault { message }
+        e => fail db_fault(e)
+    }
+    changed
+}
+
+/// Fails when some session would get more than [[MAX_PINNED_BYTES]] of pinned facts.
+priv fn check_pinned(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Fault, bsqlite.Error } {
+    let rows = db.query("SELECT project, sum(length(CAST(text AS BLOB))) FROM memory WHERE kind = 'pinned' GROUP BY project")?
+    let everywhere: i64 = 0
+    let largest: i64 = 0
+    for r in 0..rows.len() {
+        let bytes = int_cell(rows, r, 1)
+        if text_cell(rows, r, 0).is_empty() { everywhere = bytes } else { largest = std.num.max(largest, bytes) }
+    }
+    let total = everywhere + largest
+    if total > MAX_PINNED_BYTES { fail Fault { message: "a session would get $total bytes of pinned facts, over the limit of $MAX_PINNED_BYTES: unpin one first" } }
+}
+
 /// Gives the memories named by `ids` to `project` and returns how many changed; one whose text is already there stays.
 pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     if !db_exists(path)? { return 0 }
@@ -573,8 +611,12 @@ pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs, 
                 let hash = bsqlite.OwnedVal.blob(chunk_hash(project, text_cell(row, 0, 0)))
                 moved += db.exec_params("UPDATE OR IGNORE memory SET project = ?, hash = ? WHERE id = ?", [bsqlite.OwnedVal.text(project), hash, .Int(id)])?.to_u64()
             }
+            check_pinned(mut db)?
         }?
-    } catch { e => fail db_fault(e) }
+    } catch {
+        Fault { message } => fail Fault { message }
+        e => fail db_fault(e)
+    }
     moved
 }
 

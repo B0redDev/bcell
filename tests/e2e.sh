@@ -52,6 +52,12 @@ expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")"
 expect "a secret is masked" "$(retain vault "La password di staging è nel vault, password: Tr0ub4dor99 per ora.")" '"stored":1,"duplicates":0,"masked":1'
 expect "the text around a secret stays" "$(./bcell list --project vault | json 'x[0]["text"]')" "password: [secret] per ora."
 
+pin_id=$(retain pins "Le risposte vanno scritte in italiano." | json 'x["ids"][0]')
+expect "pin" "$(./bcell pin "$pin_id")" '{"pinned":1}'
+expect "list --pinned" "$(./bcell list --pinned --project pins | json '[(h["kind"], h["text"]) for h in x]')" "[('pinned', 'Le risposte vanno scritte in italiano.')]"
+expect "a pinned fact stays in its project" "$(./bcell list --pinned --project "")" "[]"
+expect "unpin" "$(./bcell unpin "$pin_id") $(./bcell list --pinned)" '{"unpinned":1} []'
+
 segreto_id=$(./bcell recall --project other "segreto" | json 'x[0]["id"]')
 copy_id=$(retain other "Il gatto di Mario si chiama Pallina." | json 'x["ids"][0]')
 expect "move, except a text already there" "$(./bcell move --project demo "$segreto_id" "$copy_id" 999)" '{"moved":1}'
@@ -92,6 +98,14 @@ context() { json 'x["hookSpecificOutput"]["additionalContext"] if x else "nothin
 retain aurora "Il deploy di Aurora si fa il giovedì mattina." >/dev/null
 retain other "Il deploy di Zefiro si fa il lunedì mattina." >/dev/null
 ask="in che giorno facciamo il deploy di produzione?"
+expect "hook: a session without pinned facts starts with nothing" "$(hook s0 SessionStart "$repo/src" source startup)" "{}"
+./bcell pin "$(retain aurora "Aurora parla solo inglese." | json 'x["ids"][0]')" "$(retain "" "Mai fare push senza chiedere." | json 'x["ids"][0]')" "$(retain zefiro "Zefiro parla francese." | json 'x["ids"][0]')" >/dev/null
+got=$(hook s0 SessionStart "$repo/src" source compact | context)
+[[ "$got" == *inglese* && "$got" == *push* && "$got" != *francese* ]] || fail "hook pinned" "$got"
+echo "ok   hook: a session starts with its pinned facts and the global ones"
+got=$(hook s0 SessionStart "$BCELL_HOME/work/plain" source startup | context)
+[[ "$got" == *push* && "$got" != *inglese* ]] || fail "hook pinned outside a repository" "$got"
+echo "ok   hook: outside a repository only the global ones"
 expect "hook: a short prompt recalls nothing" "$(hook s1 UserPromptSubmit "$repo/src" prompt "ciao" | context)" "nothing"
 got=$(hook s1 UserPromptSubmit "$repo/src" prompt "$ask" | context)
 expect "hook: the first long prompt gets its project's memories" "$got" "giovedì"

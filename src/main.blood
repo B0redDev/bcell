@@ -31,12 +31,23 @@ priv enum Cli {
     List {
         @cli.Command(value_name: "P", help: "Only this project and the global memories (default: every project)") project: Option<str>
         @cli.Command(default: "fact", help: "Which memories") kind: Kind
+        @cli.Command(help: "Only the pinned facts") pinned: bool
         @cli.Command(default: "100", value_name: "N", help: "Most memories to print") limit: u64
     }
     @cli.Command(help: "Read, search and delete memories in the terminal")
     Browse
     @cli.Command(help: "Delete memories")
     Forget {
+        @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
+        @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
+    }
+    @cli.Command(help: "Give facts to every session of their project, whatever it is about")
+    Pin {
+        @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
+        @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
+    }
+    @cli.Command(help: "Undo pin")
+    Unpin {
         @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64
         @cli.Command(positional: true, value_name: "ID", help: "More ids") more: Vec<i64>
     }
@@ -77,6 +88,12 @@ priv enum ModelCli {
 
 @derive(Copy, std.Json)
 priv struct Forgotten { deleted: u64 }
+
+@derive(Copy, std.Json)
+priv struct Pinned { pinned: u64 }
+
+@derive(Copy, std.Json)
+priv struct Unpinned { unpinned: u64 }
 
 @derive(Copy, std.Json)
 priv struct Moved { moved: u64 }
@@ -152,10 +169,10 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             let scope = Scope { project: project ?? "", all, limit, min_cosine: min_cosine()? }
             std.json.encode(recall(db_path()?, engine, scope, input)?)
         }
-        .List { project, kind, limit } => {
+        .List { project, kind, pinned, limit } => {
             let all = project is .None
             let scope = Scope { project: project ?? "", all, limit, min_cosine: 0.0 }
-            std.json.encode(list_memories(db_path()?, scope, kind.name())?)
+            std.json.encode(list_memories(db_path()?, scope, if pinned { "pinned" } else { kind.name() })?)
         }
         .Browse => {
             browse()?
@@ -165,6 +182,16 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             let ids: Vec<i64> = [id]
             ids.append_copy(more)
             std.json.encode(Forgotten { deleted: forget(db_path()?, ids)? })
+        }
+        .Pin { id, more } => {
+            let ids: Vec<i64> = [id]
+            ids.append_copy(more)
+            std.json.encode(Pinned { pinned: pin(db_path()?, true, ids)? })
+        }
+        .Unpin { id, more } => {
+            let ids: Vec<i64> = [id]
+            ids.append_copy(more)
+            std.json.encode(Unpinned { unpinned: pin(db_path()?, false, ids)? })
         }
         .Move { project, id, more } => {
             let ids: Vec<i64> = [id]
@@ -314,7 +341,7 @@ priv fn tools() -> mcp.Catalog fails { mcp.Error } {
         )
         mcp.Tool.new(
             "retain",
-            "Store one durable fact (a decision, a preference, a project detail) as a sentence that makes sense on its own. Secrets are masked: say where one is kept, not its value. Returns similar older facts: forget the ones the new fact makes outdated.",
+            "Store one durable fact (a decision, a preference, a project detail) as a sentence that makes sense on its own. Secrets are masked: say where one is kept, not its value. Returns similar older facts: forget the ones the new fact makes outdated. Run `bcell pin ID` on a fact the user wants in every session, or on one that replaces a `pinned` one.",
             mcp.Schema.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"string","description":"Omitted: the repository of this session. Empty: every project sees it"}},"required":["text"]}"#)?,
         )
         mcp.Tool.new(

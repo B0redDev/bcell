@@ -1,5 +1,5 @@
 /// Memory for agents that run a command on their events, as Claude Code and Codex do: `bcell hook` reads one
-/// event as JSON, answers a prompt with memories and saves a finished turn.
+/// event as JSON, opens a session with the pinned facts, answers a prompt with memories and saves a finished turn.
 namespace bcell
 
 /// Fewest words of a prompt worth searching with, as [[has_words]] counts them.
@@ -67,6 +67,7 @@ pub fn answer_hook(input: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.C
     let event = std.json.decode<HookEvent>(input) catch { _ => fail Fault { message: "hook expects an event of Claude Code or Codex on standard input" } }
     let path = session_path(event.session_id)?
     match event.hook_event_name {
+        "SessionStart" => on_start(event)?
         "UserPromptSubmit" => on_prompt(event, path)?
         "Stop" => on_stop(event, path)?
         _ => "{}"
@@ -107,6 +108,25 @@ priv fn forget_old_sessions(dir: str) needs { std.sys.Fs, std.sys.Clock } fails 
     }
 }
 
+/// The pinned facts. The event comes back after a compaction, which drops them.
+priv fn on_start(event: HookEvent) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    // Outside a repository only the global ones: those of every project have no limit together.
+    let scope = Scope { project: repository_of(event.cwd)? ?? "", all: false, limit: 100, min_cosine: 0.0 }
+    let facts = list_memories(db_path()?, scope, "pinned")?
+    if facts.is_empty() { return "{}" }
+    let lines: Vec<str> = ["- ${f.text}" for f in facts]
+    context_answer("SessionStart", """
+    <pinned-memories>
+    Facts the user pinned in long-term memory (bcell) for every session. Current messages win over them.
+    ${std.text.join(lines, "\n")}
+    </pinned-memories>
+    """)
+}
+
+priv fn context_answer(event: str, context: str) -> str {
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"$event\",\"additionalContext\":${std.json.encode(context)}}}"
+}
+
 /// Memories for the first prompt of a session that is long enough to search with.
 priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     // The session file must not hold a secret either.
@@ -121,8 +141,7 @@ priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sy
         let query = prompt[..prompt.floor_char_boundary(std.num.min(prompt.len(), MAX_PROMPT_BYTES))]
         let hits = recall(db_path()?, engine, scope_of(event.cwd, HOOK_MEMORIES)?, query)?
         if !hits.is_empty() {
-            let context = std.json.encode(memories_text(hits))
-            answer = "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":$context}}"
+            answer = context_answer("UserPromptSubmit", memories_text(hits))
         }
     }
     write_session(path, HookSession { prompt: prompt.clone(), recalled: before.recalled || wanted })?
@@ -132,7 +151,7 @@ priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sy
 priv fn memories_text(hits: Vec<Hit>) -> str {
     let lines: Vec<str> = []
     for h in hits {
-        let mark = if h.kind == "fact" { "fact, " } else { "" }
+        let mark = if h.kind == "turn" { "" } else { "fact, " }
         let project = if h.project.is_empty() { "global" } else { h.project.clone() }
         lines.push("- [$mark${day_of(h.created_at)}, $project, #${h.id}] ${h.text}")
     }

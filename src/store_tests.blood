@@ -240,6 +240,34 @@ test "imported conversations lose their marks and repeated paragraphs" {
     assert tidy_turns("[role: user]\nVai\n[user:end]", mut seen) == "User: Vai"
 }
 
+test "a session gets its own pinned facts and the global ones, never too many" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let near = put(path, "demo", "Il gatto si chiama Pallina.", 0)?.ids[0]
+        let long = put(path, "demo", "a".repeat(1200), 10)?.ids[0]
+        let other = put(path, "other", "b".repeat(1200), 10)?.ids[0]
+        let global = put(path, "", "c".repeat(700), 10)?.ids[0]
+        let turn = Origin { project: "demo", kind: "turn", source: "", created_at: 1000 }
+        let talk = insert_chunks(path, turn, ["User: ciao"], [axis_vec(10, 0.0)])?.ids[0]
+        // Two projects never meet in a session.
+        assert pin(path, true, [near, long, other, global, talk, 999])? == 4
+        assert [h.id for h in list_memories(path, in_project("demo"), "pinned")?] == [global, long, near]
+        assert list_memories(path, in_project("demo"), "fact")?.len() == 3
+        // A pinned fact is still found as a fact.
+        assert texts(rank(path, in_project("demo"), "micio", axis_vec(0, 0.0))?) == ["Il gatto si chiama Pallina."]
+
+        let more = put(path, "", "d".repeat(100), 10)?.ids[0]
+        assert (try pin(path, true, [more])) is .Err(_)
+        assert (try reassign(path, "demo", [other])) is .Err(_)
+        assert show(path, more)? is .Some(m) && m.kind == "fact"
+        assert show(path, other)? is .Some(o) && o.project == "other"
+        assert pin(path, false, [long])? == 1
+        assert reassign(path, "demo", [other])? == 1
+    }
+}
+
 test "one backup per day, the last seven, and no other file is touched" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("bcell")?

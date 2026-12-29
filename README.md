@@ -34,8 +34,8 @@ copies are kept. To go back to one, copy it over `bcell.db`.
 ### omp
 
 The extension recalls memories once per session, on the first prompt of at least three words, or two in a question, not
-counting common ones such as "della" or "with". It also saves each finished turn and adds the tools `bcell_recall`,
-`bcell_retain` and `bcell_forget`:
+counting common ones such as "della" or "with". It also puts the [pinned facts](#pinned-facts) in the system prompt,
+saves each finished turn, and adds the tools `bcell_recall`, `bcell_retain` and `bcell_forget`:
 
 ```sh
 ln -s "$PWD/omp/bcell.ts" ~/.omp/agent/extensions/bcell.ts
@@ -46,13 +46,15 @@ belongs to the one its tool calls work on, and recall searches every project.
 
 ### Claude Code and Codex
 
-Both run a command when you send a prompt and when the agent has answered. `bcell hook` gives the first real prompt of a
-session its memories and saves each finished turn. Put this in `~/.claude/settings.json` for Claude Code, or in
+Both run a command when a session starts, when you send a prompt and when the agent has answered. `bcell hook` opens the
+session with the [pinned facts](#pinned-facts), gives its first real prompt the memories close to it, and saves each
+finished turn. Put this in `~/.claude/settings.json` for Claude Code, or in
 `~/.codex/hooks.json` for Codex, which then asks you to trust it with `/hooks`:
 
 ```json
 {
   "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "bcell hook", "timeout": 5 }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bcell hook", "timeout": 5 }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "BLOOD_THREADS=2 bcell hook", "timeout": 30 }] }]
   }
@@ -82,9 +84,10 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 |---|---|
 | `retain [--project P] [--kind fact\|turn] [--source S] [TEXT]` | Stores a text, split into passages of up to 1200 bytes. Without a project, every project sees it. A fact, the default kind, also returns the `similar` older facts, so you can `forget` the ones it replaces. |
 | `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`; a question needs one less. |
-| `list [--project P] [--kind fact\|turn] [--limit N]` | Prints the newest facts, or conversations with `--kind turn`. With a project, only its own and the global ones. |
+| `list [--project P] [--kind fact\|turn] [--pinned] [--limit N]` | Prints the newest facts, conversations with `--kind turn`, or only the pinned facts. With a project, only its own and the global ones. |
 | `browse` | Opens the browser below, to read, search and delete memories. |
 | `forget ID...` | Deletes memories. |
+| `pin ID...`, `unpin ID...` | Gives facts to every session, or stops doing so. |
 | `move [--project P] ID...` | Gives memories to another project, or to every project. |
 | `show ID` | Prints one memory. |
 | `stats` | Counts memories per project. |
@@ -96,7 +99,17 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 | `mcp` | Serves MCP on standard input and output. |
 
 `bcell browse` opens on the facts, what your agents take as true, so you can delete the wrong ones: `x`, then `y`.
-`f` switches to every memory, `←` and `→` change the project, `/` searches by words or meaning, and `q` quits.
+`p` pins or unpins a fact, `f` switches to every memory, `←` and `→` change the project, `/` searches by words or
+meaning, and `q` quits.
+
+## Pinned facts
+
+Recall brings a fact only when the prompt is close to it. A pinned fact opens every session of its project, or every
+session at all if it has no project. In omp, Claude Code and Codex it also outlives a compaction.
+
+Pin what an agent gets wrong when it doesn't know it, such as "never push without asking". One session gets at most
+2000 bytes of pinned facts, counting its project's and the global ones; past that, `pin` fails until you unpin one. A
+session reads them when it starts, so a new pin reaches the next one.
 
 ## Secrets
 

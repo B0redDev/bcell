@@ -60,6 +60,19 @@ test "only y after x forgets, and the list closes over the gap" {
     assert listed(b) == [5, 4, 3, 1]
 }
 
+test "p pins facts only, and a pinned one stays among the facts" {
+    let b = sample()
+    assert press(mut b, "p") == .Pin
+    b.memories[0].kind = "pinned"
+    let _ = press(mut b, "f")
+    assert press(mut b, "jp") == .Nothing && b.notice == "Only facts can be pinned."
+    let _ = press(mut b, "f")
+    assert listed(b) == [5, 2, 1]
+    let g = terminal.new_grid(120, 30)
+    paint(mut g, mut b, DARK)
+    assert grid_text(g).contains("Pinned fact, 2026-") && grid_text(g).contains("5 memories, 3 facts")
+}
+
 test "search takes letters, not commands, and keeps the ranking" {
     let b = sample()
     assert press(mut b, "/xqè") == .Search && b.query == "xqè"
