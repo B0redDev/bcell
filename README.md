@@ -3,9 +3,10 @@
 Long-term memory for AI agents: one native binary, one SQLite file, no server and no API key. Written in
 [Blood](https://github.com/anomalyco/blood).
 
-bcell stores the text you give it word for word. To recall, it ranks memories by shared words (BM25) and by meaning
-(the [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model, run in the same process),
-then merges the two rankings. A question in one language finds an answer written in another.
+bcell stores the text you give it word for word, except for [secrets](#secrets). To recall, it ranks memories by shared
+words (BM25) and by meaning (the
+[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model, run in the same process), then
+merges the two rankings. A question in one language finds an answer written in another.
 
 ![bcell browse: projects on the left, facts in the middle, the open one on the right](docs/browse.png)
 
@@ -96,6 +97,18 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 
 `bcell browse` opens on the facts, what your agents take as true, so you can delete the wrong ones: `x`, then `y`.
 `f` switches to every memory, `←` and `→` change the project, `/` searches by words or meaning, and `q` quits.
+
+## Secrets
+
+Before a text is stored, `[secret]` takes the place of:
+
+- private keys, and tokens with a known prefix, such as those of OpenAI, Anthropic, GitHub, AWS, Slack and Stripe;
+- the password in a URL such as `postgres://user:password@host`;
+- a value given to a name such as `password`, `token` or `api_key`: `API_KEY=…`, `"password": "…"`, `la password è …`.
+  It must have at least 8 characters, with letters and digits.
+
+`retain` returns how many it replaced as `masked`. A password made only of letters, or told in other words, is stored:
+don't rely on this to share the database. Memories stored before bcell had this filter stay as they are.
 
 ## Speed
 

@@ -49,6 +49,9 @@ expect "facts come before turns" "$(./bcell recall --project facts "qual è la s
 
 expect "same text twice" "$(retain demo "Il gatto di Mario si chiama Pallina.")" '"stored":0,"duplicates":1'
 
+expect "a secret is masked" "$(retain vault "La password di staging è nel vault, password: Tr0ub4dor99 per ora.")" '"stored":1,"duplicates":0,"masked":1'
+expect "the text around a secret stays" "$(./bcell list --project vault | json 'x[0]["text"]')" "password: [secret] per ora."
+
 segreto_id=$(./bcell recall --project other "segreto" | json 'x[0]["id"]')
 copy_id=$(retain other "Il gatto di Mario si chiama Pallina." | json 'x["ids"][0]')
 expect "move, except a text already there" "$(./bcell move --project demo "$segreto_id" "$copy_id" 999)" '{"moved":1}'
@@ -100,6 +103,11 @@ expect "hook: the end of a turn answers with JSON" "$(hook s1 Stop "$repo" last_
 expect "hook: the turn is saved in its project" "$(./bcell list --project aurora --kind turn | json 'x[0]["project"], x[0]["source"], x[0]["text"]')" "('aurora', 's1', 'User: e in che giorno chiudiamo le modifiche al codice?"
 hook s3 Stop "$repo" last_assistant_message "Una risposta lunga abbastanza da salvare, ma senza la domanda da cui nasce la conversazione." >/dev/null
 expect "hook: a turn without its question is not saved" "$(./bcell list --kind turn | json '[h for h in x if h["source"] == "s3"]')" "[]"
+hook s4 UserPromptSubmit "$repo" prompt "il deploy usa la password: Tr0ub4dor99 di produzione" >/dev/null
+hook s4 Stop "$repo" last_assistant_message "Fatto: ho usato password=Tr0ub4dor99 per entrare e il deploy è partito senza errori." >/dev/null
+expect "hook: a turn is saved without its secrets" "$(./bcell list --project aurora --kind turn | json 'x[0]["text"].count("[secret]")')" "2"
+if grep -rqa Tr0ub4dor99 "$BCELL_HOME"/bcell.db "$BCELL_HOME/sessions" "$BCELL_HOME/backup"; then fail "secrets" "one is on disk"; fi
+echo "ok   no secret is on disk"
 status=0; echo "not json" | ./bcell hook 2>/dev/null || status=$?
 expect "hook: a failure never blocks the prompt" "$status" "1"
 

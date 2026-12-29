@@ -57,6 +57,8 @@ pub struct Origin {
 pub struct Retained {
     pub stored: u64
     pub duplicates: u64
+    /// Secrets replaced by [[MASK]] before storing.
+    pub masked: u64
     pub ids: Vec<i64>
     /// Older facts the new one may replace.
     pub similar: Vec<Hit>
@@ -215,13 +217,15 @@ priv fn close_store(move s: Store) needs { std.sys.Fs } {
     std.sys.Fs.Lock.release(move lock)
 }
 
-/// Stores `text` as passages of `origin.project`, skipping the ones already there.
+/// Stores `text`, without its secrets, as passages of `origin.project`, skipping the ones already there.
 pub fn retain(path: str, engine: Engine, origin: Origin, text: str) -> Retained needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
-    let chunks = chunk_text(text)
+    let safe = mask_secrets(text)
+    let chunks = chunk_text(safe.text)
     let known = drop_known(path, origin.project, mut chunks)?
     let vecs = [embed(engine, c, false) for c in chunks]
     let done = insert_chunks(path, origin, chunks, vecs)?
     done.duplicates += known
+    done.masked = safe.count
     if origin.kind == "fact" && done.stored > 0 { done.similar = similar_facts(path, origin.project, vecs[0], done.ids)? }
     done
 }
@@ -245,7 +249,7 @@ priv fn similar_facts(path: str, project: str, vec: [f32], new_ids: Vec<i64>) ->
 }
 
 priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]) -> Retained needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let done = Retained { stored: 0, duplicates: 0, ids: [], similar: [] }
+    let done = Retained { stored: 0, duplicates: 0, masked: 0, ids: [], similar: [] }
     if chunks.len() == 0 { return done }
     let store = open_writer(path)?
     defer close_store(move store)

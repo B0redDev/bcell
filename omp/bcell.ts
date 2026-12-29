@@ -194,7 +194,7 @@ export default function (pi: Extensions) {
     name: 'bcell_retain',
     label: 'Retain memory',
     description:
-      'Store one durable fact (a decision, a preference, a project detail) in long-term memory, as a sentence that makes sense on its own. Returns similar older facts: bcell_forget the ones the new fact makes outdated.',
+      'Store one durable fact (a decision, a preference, a project detail) in long-term memory, as a sentence that makes sense on its own. Secrets are masked: say where one is kept, not its value. Returns similar older facts: bcell_forget the ones the new fact makes outdated.',
     parameters: z.object({
       text: z.string(),
       scope: z.enum(['project', 'global']).optional(),

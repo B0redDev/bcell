@@ -109,7 +109,8 @@ priv fn forget_old_sessions(dir: str) needs { std.sys.Fs, std.sys.Clock } fails 
 
 /// Memories for the first prompt of a session that is long enough to search with.
 priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
-    let prompt = event.prompt ?? ""
+    // The session file must not hold a secret either.
+    let prompt = mask_secrets(event.prompt ?? "").text
     let before = read_session(path) ?? HookSession { prompt: "", recalled: false }
     // An interrupted prompt loses its memories, and comes again when it is sent again.
     let wanted = (!before.recalled || before.prompt == prompt) && has_words(prompt, MIN_PROMPT_WORDS)
