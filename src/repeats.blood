@@ -1,0 +1,124 @@
+/// Finds the facts the user may have had to say again. Closeness cannot tell a repeat from another message on the
+/// same topic, but it puts most repeats among the first ten, so whoever reads the report decides.
+namespace bcell
+
+/// Messages named for each fact.
+priv const MAX_REPEATS: u64 = 10
+priv const REPEAT_COSINE: f64 = 0.83
+/// What a message is about is in its first lines; logs and code come after.
+priv const MESSAGE_BYTES: u64 = 600
+
+@derive(std.Json)
+pub struct Report {
+    /// The fact with the closest message first.
+    pub facts: Vec<Repeated>
+    /// The messages the facts name, once each, oldest first.
+    pub messages: Vec<Message>
+}
+
+@derive(std.Json)
+pub struct Repeated {
+    pub id: i64
+    pub kind: str
+    pub project: str
+    pub created_at: i64
+    pub text: str
+    /// Ids of the messages, closest first.
+    pub messages: Vec<i64>
+}
+
+/// What the user wrote in one turn.
+@derive(std.Json)
+pub struct Message {
+    /// The conversation it is in.
+    pub id: i64
+    pub project: str
+    pub source: str
+    pub created_at: i64
+    pub text: str
+}
+
+/// The facts in scope, and what the user wrote.
+priv struct History {
+    /// Columns: id, kind, project, created_at, text, source, vec.
+    facts: bsqlite.RowSet
+    messages: Vec<Message>
+    /// When each session saved its first turn.
+    began: Map<str, i64>
+}
+
+/// The facts in scope with the messages closest to them, from `since` (Unix seconds) on.
+// ponytail: embeds every message again, 7 ms each; store their vectors if a month of them gets slow
+pub fn find_repeats(path: str, engine: Engine, scope: Scope, since: i64) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if !db_exists(path)? { return Report { facts: [], messages: [] } }
+    // Closed before the slow part, so that no writer waits for it.
+    let history = read_history(path, scope, since)?
+    let vecs = [embed(engine, m.text, true) for m in history.messages]
+    match_messages(move history, vecs)
+}
+
+priv fn read_history(path: str, scope: Scope, since: i64) -> History needs { std.sys.Fs } fails { Fault } {
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let began: Map<str, i64> = Map.new()
+        let sessions = store.db.query("SELECT source, min(created_at) FROM memory WHERE kind = 'turn' GROUP BY source")?
+        for r in 0..sessions.len() { began.insert(text_cell(sessions, r, 0), int_cell(sessions, r, 1)) }
+
+        let rows = store.db.query_params(
+            "SELECT project, source, created_at, text, id FROM memory WHERE kind = 'turn' AND created_at >= ?1 AND (?2 OR project = ?3) ORDER BY id",
+            [.Int(since), bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project)],
+        )?
+        let messages: Vec<Message> = []
+        let seen: Set<str> = Set.new()
+        for r in 0..rows.len() {
+            let text = user_message(text_cell(rows, r, 3))
+            let source = text_cell(rows, r, 1)
+            // A prompt sent again after an interruption is not a repeat.
+            if !has_words(text, MIN_PROMPT_WORDS) || !seen.insert("$source\n$text") { continue }
+            messages.push(Message { id: int_cell(rows, r, 4), project: text_cell(rows, r, 0), source, created_at: int_cell(rows, r, 2), text })
+        }
+        let facts = store.db.query_params(
+            "SELECT id, kind, project, created_at, text, source, vec FROM memory WHERE kind <> 'turn' AND (?1 OR project = ?2 OR project = '') ORDER BY id",
+            [bsqlite.OwnedVal.bool(scope.all), bsqlite.OwnedVal.text(scope.project)],
+        )?
+        History { facts, messages, began }
+    } catch { e => fail db_fault(e) }
+}
+
+/// The start of what the user wrote in a saved turn, or nothing when `passage` is a later part of one.
+priv fn user_message(passage: str) -> str {
+    if !passage.starts_with("User: ") { return "" }
+    let text: view str = passage["User: ".len()..passage.find("\n\nAssistant: ") ?? passage.len()]
+    text[..text.floor_char_boundary(std.num.min(text.len(), MESSAGE_BYTES))].trim()
+}
+
+/// Pairs each fact with the messages of the sessions that began after it, which should have known it.
+priv fn match_messages(move history: History, vecs: [Vec<f32>]) -> Report {
+    let History { facts, messages, began } = move history
+    let out: Vec<(f64, Repeated)> = []
+    let named: Set<i64> = Set.new()
+    for r in 0..facts.len() {
+        let .Some(cell) = facts.cell(r, 6) else { continue }
+        let .Some(vec) = cell.as_blob() else { continue }
+        let (project, created_at, source) = (text_cell(facts, r, 2), int_cell(facts, r, 3), text_cell(facts, r, 5))
+        let close: Vec<Scored> = []
+        for i in 0..vecs.len() {
+            let m: view Message = messages[i]
+            if !project.is_empty() && m.project != project { continue }
+            if m.source == source || (began.lookup(m.source) ?? 0) <= created_at { continue }
+            let value = blob_dot(vecs[i], vec).to_f64()
+            if value >= REPEAT_COSINE { close.push(Scored { id: m.id, created_at: m.created_at, fact: false, value }) }
+        }
+        if close.is_empty() { continue }
+        sort_best(mut close)
+        close.truncate(MAX_REPEATS)
+        for m in close { let _ = named.insert(m.id) }
+        out.push((close[0].value, Repeated { id: int_cell(facts, r, 0), kind: text_cell(facts, r, 1), project, created_at, text: text_cell(facts, r, 4), messages: [m.id for m in close] }))
+    }
+    out.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { b.1.id.cmp(a.1.id) } }
+    messages.retain { m => named.contains(m.id) }
+    let repeated: Vec<Repeated> = []
+    for (_, fact) in move out { repeated.push(fact) }
+    Report { facts: repeated, messages }
+}

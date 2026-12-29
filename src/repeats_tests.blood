@@ -1,0 +1,47 @@
+namespace bcell
+
+priv fn say(path: str, project: str, session: str, at: i64, message: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let origin = Origin { project: project.clone(), kind: "turn", source: session.clone(), created_at: at }
+    let _ = insert_chunks(path, origin, ["User: $message\n\nAssistant: Va bene."], [axis_vec(20, 0.0)])?
+}
+
+test "only what the user wrote is taken from a turn" {
+    assert user_message("User: rifai il logo\n\ncon l'arco\n\nAssistant: Fatto.") == "rifai il logo\n\ncon l'arco"
+    assert user_message("Assistant: Fatto.\n\nUser: no") == ""
+    assert user_message("User: ${"è".repeat(400)}").len() == MESSAGE_BYTES
+}
+
+test "a fact is matched only with sessions that began after it, in its project" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        // Facts are saved at 1000.
+        let own = put(path, "demo", "Mario vuole il parere del reviewer.", 0)?.ids[0]
+        let global = put(path, "", "Mario vuole tre prototipi.", 4)?.ids[0]
+        say(path, "demo", "old", 900, "chiedi sempre al reviewer")?
+        say(path, "demo", "old", 1100, "ancora: chiedi sempre al reviewer")?
+        say(path, "demo", "new", 1200, "hai chiesto il parere al reviewer?")?
+        say(path, "demo", "new", 1201, "hai chiesto il parere al reviewer?")?
+        say(path, "other", "far", 1300, "chiedi il parere anche al reviewer")?
+        say(path, "demo", "new", 1400, "vai")?
+
+        let all = Scope { all: true, ..in_project("") }
+        let said: Vec<str> = [m.text.clone() for m in read_history(path, all, 0)?.messages]
+        assert said == ["chiedi sempre al reviewer", "ancora: chiedi sempre al reviewer", "hai chiesto il parere al reviewer?", "chiedi il parere anche al reviewer"]
+
+        let close = match_messages(read_history(path, all, 0)?, [axis_vec(0, 0.1) for _ in said])
+        assert close.facts.len() == 1 && close.facts[0].id == own
+        assert [m.text.clone() for m in close.messages] == ["hai chiesto il parere al reviewer?"]
+        assert close.facts[0].messages == [close.messages[0].id]
+        // A global fact holds in every project, and the closest message leads.
+        let everywhere = match_messages(read_history(path, all, 0)?, [axis_vec(4, if i == 3 { 0.1 } else { 0.3 }) for i in 0..said.len()])
+        assert everywhere.facts.len() == 1 && everywhere.facts[0].id == global
+        assert [m.project.clone() for m in everywhere.messages] == ["demo", "other"]
+        assert everywhere.facts[0].messages == [everywhere.messages[1].id, everywhere.messages[0].id]
+        assert match_messages(read_history(path, all, 0)?, [axis_vec(10, 0.0) for _ in said]).facts.is_empty()
+
+        assert read_history(path, in_project("other"), 0)?.messages.len() == 1
+        assert read_history(path, all, 1300)?.messages.len() == 1
+    }
+}

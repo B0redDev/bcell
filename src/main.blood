@@ -34,6 +34,11 @@ priv enum Cli {
         @cli.Command(help: "Only the pinned facts") pinned: bool
         @cli.Command(default: "100", value_name: "N", help: "Most memories to print") limit: u64
     }
+    @cli.Command(help: "Print the facts the user may have had to repeat: each with the later messages closest to it, for you to judge")
+    Repeats {
+        @cli.Command(value_name: "P", help: "Only this project and the global facts (default: every project)") project: Option<str>
+        @cli.Command(default: "30", value_name: "N", help: "How many days of messages to read") days: u64
+    }
     @cli.Command(help: "Read, search and delete memories in the terminal")
     Browse
     @cli.Command(help: "Delete memories")
@@ -173,6 +178,14 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             let all = project is .None
             let scope = Scope { project: project ?? "", all, limit, min_cosine: 0.0 }
             std.json.encode(list_memories(db_path()?, scope, if pinned { "pinned" } else { kind.name() })?)
+        }
+        .Repeats { project, days } => {
+            let engine = Engine.open(model_dir()?)?
+            defer Engine.close(move engine)
+            let all = project is .None
+            let scope = Scope { project: project ?? "", all, limit: 0, min_cosine: 0.0 }
+            let since = now_seconds() - std.num.min(days, 36_500).to_i64() * 86_400
+            std.json.encode(find_repeats(db_path()?, engine, scope, since)?)
         }
         .Browse => {
             browse()?

@@ -230,7 +230,8 @@ export default function (pi: Extensions) {
       ctx,
     ) {
       const owner = scope === 'global' ? [] : ['--project', about?.toLowerCase() ?? (await project(ctx))]
-      return result(await run(['bcell', 'retain', '--kind', 'fact', ...owner, '-'], text, RETAIN_TIMEOUT))
+      const session = ctx.sessionManager.getSessionId()
+      return result(await run(['bcell', 'retain', '--kind', 'fact', ...owner, '--source', session, '-'], text, RETAIN_TIMEOUT))
     },
   })
   pi.registerTool({

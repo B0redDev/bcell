@@ -68,6 +68,16 @@ expect "list shows facts, newest first" "$(./bcell list --project facts | json '
 expect "list --kind turn --limit" "$(./bcell list --kind turn --limit 1 | json 'len(x), x[0]["kind"]')" "(1, 'turn')"
 expect "browse without a terminal" "$(./bcell browse 2>&1 </dev/null | cat)" "needs a terminal"
 
+retain loop "Prima di ogni release va chiesto il parere del reviewer." >/dev/null
+sleep 1.1
+retain loop --kind turn --source later "User: hai chiesto il parere del reviewer prima della release?
+
+Assistant: Non ancora, lo chiedo adesso." >/dev/null
+retain loop --kind turn --source later "User: che tempo fa domani a Perugia, piove?
+
+Assistant: Sole tutto il giorno." >/dev/null
+expect "repeats" "$(./bcell repeats --project loop | json '[f["text"][-9:] for f in x["facts"]], [m["text"] for m in x["messages"]]')" "(['reviewer.'], ['hai chiesto il parere del reviewer prima della release?'])"
+
 for i in 1 2 3 4 5 6; do retain busy "Promemoria numero $i, scritto insieme agli altri." >/dev/null & done
 wait
 expect "concurrent writers" "$(./bcell stats)" '"busy":6'

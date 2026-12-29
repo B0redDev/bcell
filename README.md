@@ -86,6 +86,7 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 | `recall [--project P] [--all] [--limit N] [--min-words N] [QUERY]` | Finds the closest memories of the project and the global ones; `--all` searches every project. Facts come first and fill at most half of the list while there are turns to show. With `--min-words`, a query with fewer words, common ones aside, prints `null`; a question needs one less. |
 | `list [--project P] [--kind fact\|turn] [--pinned] [--limit N]` | Prints the newest facts, conversations with `--kind turn`, or only the pinned facts. With a project, only its own and the global ones. |
 | `browse` | Opens the browser below, to read, search and delete memories. |
+| `repeats [--project P] [--days N]` | Prints the facts you may have had to [repeat](#repeated-facts), with the messages of the last 30 days closest to each. |
 | `forget ID...` | Deletes memories. |
 | `pin ID...`, `unpin ID...` | Gives facts to every session, or stops doing so. |
 | `move [--project P] ID...` | Gives memories to another project, or to every project. |
@@ -110,6 +111,13 @@ session at all if it has no project. In omp, Claude Code and Codex it also outli
 Pin what an agent gets wrong when it doesn't know it, such as "never push without asking". One session gets at most
 2000 bytes of pinned facts, counting its project's and the global ones; past that, `pin` fails until you unpin one. A
 session reads them when it starts, so a new pin reaches the next one.
+
+## Repeated facts
+
+A fact you keep telling your agents is one they don't get in time. Ask an agent to run `bcell repeats` and tell you
+which ones those are. For each fact it names up to ten of your messages, from sessions that began after the fact was
+saved. They are the closest in meaning, not proof: most only share the topic, so the agent has to read them. Then pin
+the fact, or write it more clearly if it is pinned already.
 
 ## Secrets
 
