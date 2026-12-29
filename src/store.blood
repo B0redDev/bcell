@@ -43,6 +43,9 @@ priv const SCHEMA: str = """
       created_at INTEGER NOT NULL, hash BLOB NOT NULL UNIQUE, text TEXT NOT NULL, vec BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS memory_project ON memory(project);
     CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
+    CREATE TABLE IF NOT EXISTS change (hash BLOB PRIMARY KEY, place INTEGER NOT NULL, at INTEGER NOT NULL, gone INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS change_place ON change(place);
+    CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, sent INTEGER NOT NULL, received INTEGER NOT NULL, at INTEGER NOT NULL);
     """
 
 /// Most bytes of pinned facts one session gets, its project's and the global ones together: they cost tokens in every
@@ -198,6 +201,15 @@ priv fn open_writer(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fail
     let store = open_store(path, .Exclusive)?
     errdefer close_store(move store)
     if existed { back_up(path, std.time.format_date(std.time.civil_from_days(std.time.wall_ns() / DAY_NS)))? }
+    try {
+        if store.db.query("SELECT 1 FROM sqlite_master WHERE name = 'progress'")?.is_empty() {
+            store.db.transaction_immediate() { mut db =>
+                let _ = db.exec(SCHEMA)?
+                // A database from before sync: each memory last changed when it was stored.
+                let _ = db.exec("INSERT INTO change (hash, place, at, gone) SELECT hash, id, created_at * 1000000000, 0 FROM memory")?
+            }?
+        }
+    } catch { e => fail db_fault(e) }
     store
 }
 
@@ -262,23 +274,10 @@ priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]
     defer close_store(move store)
     try {
         store.db.transaction_immediate() { mut db =>
-            let _ = db.exec(SCHEMA)?
             for i in 0..chunks.len() {
-                let changed = db.exec_params(
-                    "INSERT OR IGNORE INTO memory (project, kind, source, created_at, hash, text, vec) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        bsqlite.OwnedVal.text(origin.project)
-                        bsqlite.OwnedVal.text(origin.kind)
-                        bsqlite.OwnedVal.text(origin.source)
-                        .Int(origin.created_at)
-                        bsqlite.OwnedVal.blob(chunk_hash(origin.project, chunks[i]))
-                        bsqlite.OwnedVal.text(chunks[i])
-                        bsqlite.OwnedVal.blob(vec_bytes(vecs[i]))
-                    ],
-                )?
-                if changed == 1 {
-                    let id = db.last_insert_rowid()
-                    let _ = db.exec_params("INSERT INTO mem_fts (rowid, text) VALUES (?, ?)", [.Int(id), bsqlite.OwnedVal.text(chunks[i])])?
+                let hash = chunk_hash(origin.project, chunks[i])
+                if insert_memory(mut db, origin, hash, chunks[i], vec_bytes(vecs[i]))? is .Some(id) {
+                    mark(mut db, hash, false)?
                     done.ids.push(id)
                     done.stored += 1
                 } else {
@@ -288,6 +287,31 @@ priv fn insert_chunks(path: str, origin: Origin, chunks: [str], vecs: [Vec<f32>]
         }?
     } catch { e => fail db_fault(e) }
     done
+}
+
+/// The id of the new memory, or `.None` when its text is already there.
+priv fn insert_memory(mut db: bsqlite.Database, origin: Origin, hash: [u8], text: str, vec: [u8]) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = db.exec_params(
+        "INSERT OR IGNORE INTO memory (project, kind, source, created_at, hash, text, vec) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(origin.project)
+            bsqlite.OwnedVal.text(origin.kind)
+            bsqlite.OwnedVal.text(origin.source)
+            .Int(origin.created_at)
+            bsqlite.OwnedVal.blob(hash)
+            bsqlite.OwnedVal.text(text)
+            bsqlite.OwnedVal.blob(vec)
+        ],
+    )?
+    if changed != 1 { return .None }
+    let id = db.last_insert_rowid()
+    let _ = db.exec_params("INSERT INTO mem_fts (rowid, text) VALUES (?, ?)", [.Int(id), bsqlite.OwnedVal.text(text)])?
+    .Some(id)
+}
+
+priv fn delete_memory(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM memory WHERE id = ?", [.Int(id)])?
+    let _ = db.exec_params("DELETE FROM mem_fts WHERE rowid = ?", [.Int(id)])?
 }
 
 priv fn vec_bytes(v: [f32]) -> std.bytes.Bytes {
@@ -586,10 +610,15 @@ pub fn forget(path: str, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.Clock } 
     let store = open_writer(path)?
     defer close_store(move store)
     try {
-        for id in ids {
-            deleted += store.db.exec_params("DELETE FROM memory WHERE id = ?", [.Int(id)])?.to_u64()
-            let _ = store.db.exec_params("DELETE FROM mem_fts WHERE rowid = ?", [.Int(id)])?
-        }
+        store.db.transaction_immediate() { mut db =>
+            for id in ids {
+                let row = db.query_params("SELECT hash FROM memory WHERE id = ?", [.Int(id)])?
+                if row.is_empty() { continue }
+                delete_memory(mut db, id)?
+                mark(mut db, blob_cell(row, 0, 0), true)?
+                deleted += 1
+            }
+        }?
     } catch { e => fail db_fault(e) }
     deleted
 }
@@ -604,7 +633,11 @@ pub fn pin(path: str, on: bool, ids: [i64]) -> u64 needs { std.sys.Fs, std.sys.C
     try {
         store.db.transaction_immediate() { mut db =>
             for id in ids {
-                changed += db.exec_params("UPDATE memory SET kind = ? WHERE id = ? AND kind = ?", [bsqlite.OwnedVal.text(to), .Int(id), bsqlite.OwnedVal.text(from)])?.to_u64()
+                let row = db.query_params("SELECT hash FROM memory WHERE id = ? AND kind = ?", [.Int(id), bsqlite.OwnedVal.text(from)])?
+                if row.is_empty() { continue }
+                let _ = db.exec_params("UPDATE memory SET kind = ? WHERE id = ?", [bsqlite.OwnedVal.text(to), .Int(id)])?
+                mark(mut db, blob_cell(row, 0, 0), false)?
+                changed += 1
             }
             check_pinned(mut db)?
         }?
@@ -637,10 +670,14 @@ pub fn reassign(path: str, project: str, ids: [i64]) -> u64 needs { std.sys.Fs, 
     try {
         store.db.transaction_immediate() { mut db =>
             for id in ids {
-                let row = db.query_params("SELECT text FROM memory WHERE id = ?1 AND project <> ?2", [.Int(id), bsqlite.OwnedVal.text(project)])?
+                let row = db.query_params("SELECT text, hash FROM memory WHERE id = ?1 AND project <> ?2", [.Int(id), bsqlite.OwnedVal.text(project)])?
                 if row.is_empty() { continue }
-                let hash = bsqlite.OwnedVal.blob(chunk_hash(project, text_cell(row, 0, 0)))
-                moved += db.exec_params("UPDATE OR IGNORE memory SET project = ?, hash = ? WHERE id = ?", [bsqlite.OwnedVal.text(project), hash, .Int(id)])?.to_u64()
+                let hash = chunk_hash(project, text_cell(row, 0, 0))
+                if db.exec_params("UPDATE OR IGNORE memory SET project = ?, hash = ? WHERE id = ?", [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.blob(hash), .Int(id)])? != 1 { continue }
+                // To the other computers it is a memory gone and a new one.
+                mark(mut db, blob_cell(row, 0, 1), true)?
+                mark(mut db, hash, false)?
+                moved += 1
             }
             check_pinned(mut db)?
         }?

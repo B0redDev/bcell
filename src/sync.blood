@@ -1,0 +1,277 @@
+/// Keeps the databases of several computers the same through one of them, the hub, which the others reach by ssh.
+/// Each remembers when every memory last changed or was deleted, and the latest change wins, so changes may arrive
+/// twice or in any order.
+namespace bcell
+
+/// Both ends must speak the same one.
+priv const SYNC_FORMAT: u64 = 1
+/// Changes in one message; the rest follow in more.
+priv const SYNC_BATCH: u64 = 500
+priv const SYNC_TIMEOUT_NS: u64 = 120_000_000_000
+priv const UNREADABLE: Fault = Fault { message: "a change cannot be read" }
+
+/// A memory as it is after its last change.
+@derive(std.Json)
+priv struct Change {
+    hash: str
+    /// Unix nanoseconds.
+    at: i64
+    /// Deleted: the fields below are empty.
+    gone: bool
+    project: str
+    kind: str
+    source: str
+    created_at: i64
+    text: str
+    /// Base64, so that the hub does not run the model.
+    vec: str
+}
+
+@derive(std.Json)
+priv struct Request {
+    format: u64
+    /// Place in the hub's changes up to which the sender has them.
+    after: i64
+    changes: Vec<Change>
+}
+
+@derive(std.Json)
+priv struct Reply {
+    format: u64
+    after: i64
+    more: bool
+    /// The hub has fewer changes than the sender saw: it was replaced, and needs everything again.
+    lost: bool
+    changes: Vec<Change>
+}
+
+@derive(std.Json)
+pub struct Synced {
+    pub hub: str
+    pub sent: u64
+    pub received: u64
+}
+
+/// How far this computer is with its hub.
+@derive(Copy)
+priv struct Progress {
+    /// Place in this database's changes up to which the hub has them.
+    sent: i64
+    /// The same in the hub's.
+    received: i64
+    /// Unix seconds of the last sync.
+    at: i64
+}
+
+priv struct Batch {
+    changes: Vec<Change>
+    /// Place of the last one.
+    last: i64
+    full: bool
+}
+
+priv fn hub_path() -> str needs { std.sys.Env } fails { Fault } { std.path.join(home_dir()?, "hub") }
+
+/// The ssh name of the hub, if this computer has one.
+priv fn hub_name() -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let path = hub_path()?
+    if !db_exists(path)? { return .None }
+    let name = (std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }).trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Makes `host` the hub from now on.
+pub fn set_hub(path: str, host: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fault } {
+    if hub_name()? is .Some(name) && name == host { return }
+    let (home, file) = (home_dir()?, hub_path()?)
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text(file, "$host\n")?
+    } catch { e => fail io_fault(e) }
+    let store = open_writer(path)?
+    defer close_store(move store)
+    // Another hub has seen nothing yet.
+    save_progress(mut store.db, Progress { sent: 0, received: 0, at: 0 }) catch { e => fail db_fault(e) }
+}
+
+/// Unix seconds of the last sync, or 0.
+pub fn last_sync(path: str) -> i64 needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return 0 }
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        if store.db.query("SELECT 1 FROM sqlite_master WHERE name = 'progress'")?.is_empty() { return 0 }
+        read_progress(mut store.db)?.at
+    } catch { e => fail db_fault(e) }
+}
+
+/// Notes that the memory `hash` changed now.
+priv fn mark(mut db: bsqlite.Database, hash: [u8], gone: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // Later than the change it replaces, even when that came from a computer whose clock is ahead.
+    let before = db.query_params("SELECT at FROM change WHERE hash = ?", [bsqlite.OwnedVal.blob(hash)])?
+    let at = std.num.max(std.time.wall_ns(), int_cell(before, 0, 0) + 1)
+    write_change(mut db, hash, at, gone)?
+}
+
+priv fn write_change(mut db: bsqlite.Database, hash: [u8], at: i64, gone: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let place = last_place(mut db)? + 1
+    let _ = db.exec_params("INSERT OR REPLACE INTO change (hash, place, at, gone) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.blob(hash), .Int(place), .Int(at), bsqlite.OwnedVal.bool(gone)])?
+}
+
+priv fn last_place(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    int_cell(db.query("SELECT max(place) FROM change")?, 0, 0)
+}
+
+priv fn read_progress(mut db: bsqlite.Database) -> Progress needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = db.query("SELECT sent, received, at FROM progress")?
+    Progress { sent: int_cell(row, 0, 0), received: int_cell(row, 0, 1), at: int_cell(row, 0, 2) }
+}
+
+priv fn save_progress(mut db: bsqlite.Database, p: Progress) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO progress (id, sent, received, at) VALUES (1, ?, ?, ?)", [.Int(p.sent), .Int(p.received), .Int(p.at)])?
+}
+
+priv fn changes_after(mut db: bsqlite.Database, after: i64) -> Batch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT c.hash, c.place, c.at, c.gone, m.project, m.kind, m.source, m.created_at, m.text, m.vec FROM change c LEFT JOIN memory m ON m.hash = c.hash WHERE c.place > ? ORDER BY c.place LIMIT ?",
+        [.Int(after), .Int(SYNC_BATCH.to_i64())],
+    )?
+    let changes: Vec<Change> = []
+    for r in 0..rows.len() {
+        changes.push(Change {
+            hash: std.enc.hex_str(blob_cell(rows, r, 0))
+            at: int_cell(rows, r, 2)
+            gone: int_cell(rows, r, 3) == 1
+            project: text_cell(rows, r, 4)
+            kind: text_cell(rows, r, 5)
+            source: text_cell(rows, r, 6)
+            created_at: int_cell(rows, r, 7)
+            text: text_cell(rows, r, 8)
+            vec: std.enc.base64_str(blob_cell(rows, r, 9), .Standard)
+        })
+    }
+    Batch { changes, last: if rows.is_empty() { after } else { int_cell(rows, rows.len() - 1, 1) }, full: rows.len() == SYNC_BATCH }
+}
+
+priv fn blob_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> {
+    let .Some(cell) = rows.cell(row, column) else { return [] }
+    let .Some(blob) = cell.as_blob() else { return [] }
+    std.slice.to_vec(blob)
+}
+
+/// Applies the changes that are newer than what is here.
+priv fn apply_changes(mut db: bsqlite.Database, changes: [Change]) needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    for c in changes {
+        let hash = std.enc.hex_decode_vec(c.hash)?
+        let known = db.query_params("SELECT at FROM change WHERE hash = ?", [bsqlite.OwnedVal.blob(hash)])?
+        if int_cell(known, 0, 0) >= c.at { continue }
+        let row = db.query_params("SELECT id FROM memory WHERE hash = ?", [bsqlite.OwnedVal.blob(hash)])?
+        let id = int_cell(row, 0, 0)
+        if c.gone {
+            delete_memory(mut db, id)?
+        } else if row.is_empty() {
+            let _ = insert_memory(mut db, Origin { project: c.project.clone(), kind: c.kind.clone(), source: c.source.clone(), created_at: c.created_at }, hash, c.text, std.enc.base64_decode_vec(std.bytes.of_str(c.vec), .Standard)?)?
+        } else {
+            let _ = db.exec_params("UPDATE memory SET kind = ?, source = ?, created_at = ? WHERE id = ?", [bsqlite.OwnedVal.text(c.kind), bsqlite.OwnedVal.text(c.source), .Int(c.created_at), .Int(id)])?
+        }
+        write_change(mut db, hash, c.at, c.gone)?
+    }
+}
+
+/// The hub's side: takes the changes in `input` and answers with those the sender does not have.
+pub fn answer_sync(path: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let request = std.json.decode<Request>(input) catch { _ => fail Fault { message: "merge expects a message of bcell sync on standard input" } }
+    check_format(request.format)?
+    let store = open_writer(path)?
+    defer close_store(move store)
+    try {
+        let reply = store.db.transaction_immediate() { mut db =>
+            let lost = request.after > last_place(mut db)?
+            // Read before the sender's own changes are here, so that they don't go back to it.
+            let news = changes_after(mut db, if lost { 0 } else { request.after })?
+            apply_changes(mut db, request.changes)?
+            Reply { format: SYNC_FORMAT, after: if news.full { news.last } else { last_place(mut db)? }, more: news.full, lost, changes: news.changes }
+        }?
+        std.json.encode(reply)
+    } catch {
+        std.Malformed { .. } => fail UNREADABLE
+        e => fail db_fault(e)
+    }
+}
+
+priv fn check_format(format: u64) fails { Fault } {
+    if format != SYNC_FORMAT { fail Fault { message: "the two computers have different versions of bcell: update both" } }
+}
+
+/// Sends the hub what changed here and takes what changed elsewhere.
+pub fn sync(path: str) -> Synced needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let .Some(hub) = hub_name()? else { fail Fault { message: "name the hub first: bcell sync HOST" } }
+    // One at a time; the database itself stays free while ssh works.
+    let file = hub_path()?
+    let lock = std.sys.Fs.lock_path(file, .Exclusive) catch { e => fail io_fault(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let done = Synced { hub: hub.clone(), sent: 0, received: 0 }
+    loop {
+        let (progress, batch) = next_batch(path)?
+        let reply = ask_hub(hub, Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone() })?
+        take_reply(path, progress, batch, reply)?
+        if !reply.lost { done.sent += batch.changes.len() }
+        done.received += reply.changes.len()
+        if !reply.lost && !reply.more && !batch.full { return done }
+    }
+}
+
+priv fn next_batch(path: str) -> (Progress, Batch) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let store = open_writer(path)?
+    defer close_store(move store)
+    try {
+        let progress = read_progress(mut store.db)?
+        (progress, changes_after(mut store.db, progress.sent)?)
+    } catch { e => fail db_fault(e) }
+}
+
+priv fn take_reply(path: str, progress: Progress, batch: Batch, reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let store = open_writer(path)?
+    defer close_store(move store)
+    try {
+        store.db.transaction_immediate() { mut db =>
+            let quiet = last_place(mut db)? == batch.last
+            apply_changes(mut db, reply.changes)?
+            // What just came from the hub need not go back, unless something else changed here meanwhile.
+            let sent = if reply.lost { 0 } else if quiet { last_place(mut db)? } else { batch.last }
+            save_progress(mut db, Progress { sent, received: reply.after, at: now_seconds() })?
+        }?
+    } catch {
+        std.Malformed { .. } => fail UNREADABLE
+        e => fail db_fault(e)
+    }
+}
+
+priv fn ask_hub(hub: str, request: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fault } {
+    let file = "${hub_path()?}.out"
+    std.sys.write_text(file, std.json.encode(request)) catch { e => fail io_fault(e) }
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let command = std.sys.command("sh")
+    command.args = ["-c", "exec ssh -C -o BatchMode=yes -o ConnectTimeout=10 -- \"$$1\" bcell merge < \"$$2\"", "sh", hub.clone(), file.clone()]
+    command.timeout_ns = SYNC_TIMEOUT_NS
+    let out = std.sys.run_bytes(command, 0) catch { e => fail Fault { message: "ssh $hub: ${e.kind.message()}" } }
+    if out.status != .Code(0) {
+        let said = std.text.from_utf8_lossy(out.stderr).trim()
+        fail Fault { message: "$hub did not answer: ${if said.is_empty() { "ssh failed" } else { said }}" }
+    }
+    let reply = std.json.decode<Reply>(std.text.from_utf8_lossy(out.stdout)) catch { _ => fail Fault { message: "$hub sent something that is not from bcell" } }
+    check_format(reply.format)?
+    reply
+}
+
+/// Starts a sync that outlives this process, if there is a hub: whoever changed a memory does not wait for the network.
+priv fn sync_later() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { Fault } {
+    if hub_name()? is .None { return }
+    let program = std.os.self_path() catch { std.os.Errno { .. } => fail Fault { message: "cannot find the bcell program" } }
+    let command = std.sys.command("sh")
+    command.args = ["-c", "nohup \"$$1\" sync >/dev/null 2>&1 &", "sh", program]
+    let _ = try std.sys.run_bytes(command, 0)
+}

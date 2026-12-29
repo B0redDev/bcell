@@ -21,7 +21,7 @@ scripts/fetch-model.sh                      # 490 MB from Hugging Face, checksum
 ln -s "$PWD/bcell" ~/.local/bin/bcell
 ```
 
-Two environment variables configure it; there is no configuration file:
+Two environment variables configure it:
 
 | Variable | Default | What it sets |
 |---|---|---|
@@ -30,6 +30,23 @@ Two environment variables configure it; there is no configuration file:
 
 The first write of each day copies the database to `backup/bcell-YYYY-MM-DD.db` in the same folder, and the last seven
 copies are kept. To go back to one, copy it over `bcell.db`.
+
+### Several computers
+
+One of them, the hub, keeps the memories of all: choose one that is always on and that the others reach by ssh without
+a password. Install bcell there, on the `PATH` of ssh commands, then on each of the others run once:
+
+```sh
+bcell sync my-server   # its ssh name
+```
+
+From then on every change goes to the hub in the background, along with what changed elsewhere, and so does the start of
+a session. Each computer keeps a full copy and searches that, so nothing waits for the network, and changes made offline
+go with the next sync. When two computers change the same memory, the later change wins. Agents on the hub use the same
+database directly.
+
+The hub holds the memories unencrypted. It is not a backup: a memory you forget is forgotten everywhere, and restoring
+an old copy of one database does not bring it back. Delete `~/.local/share/bcell/hub` to stop.
 
 ### omp
 
@@ -92,7 +109,9 @@ Each command except `browse` prints one JSON value. `TEXT` and `QUERY` come from
 | `pin ID...`, `unpin ID...` | Gives facts to every session, or stops doing so. |
 | `move [--project P] ID...` | Gives memories to another project, or to every project. |
 | `show ID` | Prints one memory. |
-| `stats` | Counts memories per project. |
+| `sync [HOST]` | Exchanges changes with the [hub](#several-computers). |
+| `merge` | Answers another computer's `sync`, on the hub. |
+| `stats` | Counts memories per project, and says when the last sync was. |
 | `tokenize TEXT`, `embed [--query] TEXT` | Print token ids, or the 384 numbers of the vector. |
 | `bench` | Times the encoder. |
 | `model prepare` | Compiles `tokenizer.json`; `fetch-model.sh` runs it. |
@@ -144,6 +163,7 @@ is stored: don't rely on this to share the database. Memories stored before bcel
 
 ## Limits
 
+- An id names a memory on one computer only.
 - The model reads at most 512 tokens of a passage. Dense code can pass that within 1200 bytes; its tail then counts
   only for word search.
 - Recall compares the query with every memory in scope, which stays fast up to about 200,000 passages.

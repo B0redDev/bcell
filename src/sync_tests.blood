@@ -1,0 +1,123 @@
+namespace bcell
+
+/// What `sync` does, with the hub in a file here instead of behind ssh.
+priv fn meet(path: str, hub: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let received: u64 = 0
+    loop {
+        let (progress, batch) = next_batch(path)?
+        let request = std.json.encode(Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone() })
+        let reply = std.json.decode<Reply>(answer_sync(hub, request)?) catch { _ => fail UNREADABLE }
+        take_reply(path, progress, batch, reply)?
+        received += reply.changes.len()
+        if !reply.lost && !reply.more && !batch.full { return received }
+    }
+}
+
+priv fn everything(path: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let all = Scope { all: true, limit: 10_000, ..in_project("") }
+    let out: Vec<str> = ["${m.kind} ${m.project}: ${m.text}" for m in list_memories(path, all, "")?]
+    out.sort()
+    out
+}
+
+test "what one computer learns, changes or forgets reaches the other through the hub" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (pc, mac, hub) = (dir.join("pc.db")?, dir.join("mac.db")?, dir.join("hub.db")?)
+        let cat = put(pc, "demo", "Il gatto si chiama Pallina.", 0)?.ids[0]
+        let tea = put(pc, "demo", "Mario ama il tè.", 4)?.ids[0]
+        let _ = put(mac, "", "Il Mac è in ufficio.", 8)?
+        assert meet(pc, hub)? == 0
+        assert meet(mac, hub)? == 2
+        assert meet(pc, hub)? == 1
+        assert everything(pc)? == ["fact : Il Mac è in ufficio.", "fact demo: Il gatto si chiama Pallina.", "fact demo: Mario ama il tè."]
+        assert everything(mac)? == everything(pc)? && everything(hub)? == everything(pc)?
+        // The vector and the word index travel too.
+        assert texts(rank(mac, in_project("demo"), "micio", axis_vec(0, 0.1))?) == ["Il gatto si chiama Pallina."]
+        assert texts(rank(mac, in_project("demo"), "tè Mario", axis_vec(20, 0.0))?) == ["Mario ama il tè."]
+        // Nothing new: nothing goes around.
+        assert next_batch(pc)?.1.changes.is_empty() && meet(pc, hub)? == 0 && meet(mac, hub)? == 0
+
+        assert forget(pc, [cat])? == 1 && pin(pc, true, [tea])? == 1
+        let _ = meet(pc, hub)?
+        let _ = meet(mac, hub)?
+        assert everything(mac)? == ["fact : Il Mac è in ufficio.", "pinned demo: Mario ama il tè."]
+        assert rank(mac, in_project("demo"), "gatto Pallina", axis_vec(0, 0.0))?.is_empty()
+        assert reassign(pc, "other", [tea])? == 1
+        let _ = meet(pc, hub)?
+        let _ = meet(mac, hub)?
+        assert everything(mac)? == ["fact : Il Mac è in ufficio.", "pinned other: Mario ama il tè."]
+        // A forgotten text may be learned again, on any computer.
+        let _ = put(mac, "demo", "Il gatto si chiama Pallina.", 0)?
+        let _ = meet(mac, hub)?
+        let _ = meet(pc, hub)?
+        assert everything(pc)? == everything(mac)? && everything(pc)?.len() == 3
+    }
+}
+
+test "of two changes made apart the later wins on every computer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (pc, mac, hub) = (dir.join("pc.db")?, dir.join("mac.db")?, dir.join("hub.db")?)
+        let here = put(pc, "demo", "Mario ama il tè.", 0)?.ids[0]
+        let _ = meet(pc, hub)?
+        let _ = meet(mac, hub)?
+        let there = list_memories(mac, in_project("demo"), "fact")?[0].id
+        assert forget(pc, [here])? == 1
+        assert pin(mac, true, [there])? == 1
+        // The older one reaches the hub last.
+        let _ = meet(mac, hub)?
+        let _ = meet(pc, hub)?
+        let _ = meet(mac, hub)?
+        assert everything(pc)? == ["pinned demo: Mario ama il tè."]
+        assert everything(mac)? == everything(pc)? && everything(hub)? == everything(pc)?
+    }
+}
+
+test "a long history goes in batches, and a new hub gets it all again" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (pc, mac, hub, other) = (dir.join("pc.db")?, dir.join("mac.db")?, dir.join("hub.db")?, dir.join("other.db")?)
+        let count = SYNC_BATCH * 2 + 7
+        let turn = Origin { project: "demo", kind: "turn", source: "s", created_at: 1000 }
+        let _ = insert_chunks(pc, turn, ["User: prova $i" for i in 0..count], [axis_vec(0, 0.0) for _ in 0..count])?
+        let _ = meet(pc, hub)?
+        assert everything(hub)?.len() == count
+        assert meet(mac, hub)? == count && everything(mac)? == everything(pc)?
+        let _ = meet(pc, other)?
+        assert everything(other)? == everything(pc)?
+    }
+}
+
+priv fn drop_sync_tables(path: str) needs { std.sys.Fs } fails { Fault } {
+    let store = open_store(path, .Exclusive)?
+    defer close_store(move store)
+    let _ = store.db.exec("DROP TABLE change; DROP TABLE progress") catch { e => fail db_fault(e) }
+}
+
+test "a database from before sync sends what it holds" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (pc, hub) = (dir.join("pc.db")?, dir.join("hub.db")?)
+        let _ = put(pc, "demo", "Mario ama il tè.", 0)?
+        drop_sync_tables(pc)?
+        assert last_sync(pc)? == 0
+        let _ = meet(pc, hub)?
+        assert everything(hub)? == ["fact demo: Mario ama il tè."] && last_sync(pc)? > 0
+    }
+}
+
+test "a message of another version changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hub = dir.join("hub.db")?
+        assert (try answer_sync(hub, "{\"format\":2,\"after\":0,\"changes\":[]}")) is .Err(_)
+        assert (try answer_sync(hub, "ciao")) is .Err(_)
+        assert !db_exists(hub)?
+    }
+}

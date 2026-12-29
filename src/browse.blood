@@ -502,7 +502,7 @@ priv fn paint_footer(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
 }
 
 /// Opens the browser and stays in it until the user quits.
-pub fn browse() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
+pub fn browse() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
     let everything = Scope { project: "", all: true, limit: BROWSED, min_cosine: 0.0 }
     let b = Browser.new(list_memories(db_path()?, everything, "")?)
     let engine = Engine.open(model_dir()?)?
@@ -541,13 +541,19 @@ pub fn browse() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks,
                 .Pin => if b.open_memory() is .Some(place) {
                     let on = b.memories[place].kind == "fact"
                     match try { pin(db_path()?, on, [b.memories[place].id])? } {
-                        .Ok(_) => { b.memories[place].kind = if on { "pinned" } else { "fact" } }
+                        .Ok(_) => {
+                            b.memories[place].kind = if on { "pinned" } else { "fact" }
+                            sync_later()?
+                        }
                         .Err(e) => { b.notice = e.message }
                     }
                 }
                 .Forget => if b.open_memory() is .Some(place) {
                     match try { forget(db_path()?, [b.memories[place].id])? } {
-                        .Ok(_) => b.remove_open()
+                        .Ok(_) => {
+                            b.remove_open()
+                            sync_later()?
+                        }
                         .Err(e) => { b.notice = e.message }
                     }
                 }

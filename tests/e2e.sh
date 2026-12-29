@@ -88,6 +88,32 @@ expect "forget" "$(./bcell forget "$cat_id")" '{"deleted":1}'
 echo "ok   forgotten rows stay out of recall"
 ./bcell show "$cat_id" 2>/dev/null && fail "show" "a forgotten id exits 0"
 
+# Three computers: this one, a second one, and the hub behind a fake ssh.
+bin="$BCELL_HOME/bin" hub="$BCELL_HOME/hub-home" mac="$BCELL_HOME/mac-home"
+mkdir -p "$bin" "$hub" "$mac" && ln -s "$models" "$mac/models"
+cat >"$bin/ssh" <<EOF
+#!/usr/bin/env bash
+while [[ "\$1" != -- ]]; do shift; done
+[[ "\$2" == brain ]] || { echo "ssh: Could not resolve hostname \$2" >&2; exit 255; }
+[[ "\${*:3}" == "bcell merge" ]] || exit 1
+BCELL_HOME="$hub" exec "$PWD/bcell" merge
+EOF
+chmod +x "$bin/ssh"
+old_path=$PATH PATH="$bin:$PATH"
+on_mac() { BCELL_HOME="$mac" ./bcell "$@"; }
+expect "sync needs a hub" "$(./bcell sync 2>&1 || true)" "bcell sync HOST"
+expect "sync sends everything the first time" "$(./bcell sync brain | json 'x["hub"], x["received"], x["sent"] == '"$(./bcell stats | json 'x["memories"]')")" "('brain', 0, "
+expect "another computer gets it" "$(on_mac sync brain >/dev/null; on_mac stats | json 'x["projects"]')" "$(./bcell stats | json 'x["projects"]')"
+ask="qual è la soglia del coseno di bcell?"
+expect "and recalls the same" "$(BCELL_HOME="$mac" top --project facts "$ask")" "$(top --project facts "$ask")"
+on_mac retain --project shared "Il treno di Mario parte alle sette." >/dev/null
+for _ in {1..50}; do [[ "$(BCELL_HOME="$hub" ./bcell stats)" == *shared* ]] && break; sleep 0.1; done
+expect "a change goes to the hub by itself" "$(BCELL_HOME="$hub" ./bcell list --project shared --limit 1)" "treno"
+expect "and comes here with the next sync" "$(./bcell sync | json 'x["received"]') $(./bcell list --project shared --limit 1)" "1 "
+expect "a hub that does not answer says why" "$(./bcell sync nowhere 2>&1 || true)" "nowhere did not answer: ssh: Could not resolve"
+rm "$BCELL_HOME/hub"
+PATH=$old_path
+
 # The copy was made before the second write.
 cp "$BCELL_HOME"/backup/bcell-2*.db "$BCELL_HOME/bcell.db"
 expect "a restored backup works" "$(top --project demo "come si chiama il micio?") $(./bcell stats)" 'Pallina. {"memories":1'

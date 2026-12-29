@@ -67,6 +67,10 @@ priv enum Cli {
     Show { @cli.Command(positional: true, value_name: "ID", help: "Memory id") id: i64 }
     @cli.Command(help: "Count the memories of each project")
     Stats
+    @cli.Command(help: "Exchange changes with the hub, the computer that keeps the memories of all the others")
+    Sync { @cli.Command(positional: true, value_name: "HOST", help: "ssh name of the hub, needed the first time") host: Option<str> }
+    @cli.Command(help: "Answer another computer's sync, read from standard input")
+    Merge
     @cli.Command(help: "Print the token ids of TEXT")
     Tokenize { @cli.Command(positional: true, value_name: "TEXT", help: "Text; omitted or - reads standard input") text: Option<str> }
     @cli.Command(help: "Print the vector of TEXT")
@@ -109,6 +113,9 @@ priv struct Stats {
     memories: u64
     projects: Map<str, u64>
     db_bytes: u64
+    hub: Option<str>
+    /// Unix seconds; 0 before the first one.
+    synced_at: i64
 }
 
 @derive(Copy, std.Json)
@@ -153,7 +160,7 @@ priv fn text_or_stdin(arg: Option<str>) -> str needs { std.sys.Stdio } fails { F
 
 priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 
-priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
+priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
     match move command {
         .Retain { project, kind, source, text } => {
             let input = text_or_stdin(text)?
@@ -222,8 +229,13 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             let memories: u64 = 0
             for n in projects.values_view() { memories += n }
             let db_bytes = if db_exists(path)? { (std.sys.Fs.stat(path) catch { e => fail io_fault(e) }).len } else { 0 }
-            std.json.encode(Stats { memories, projects, db_bytes })
+            std.json.encode(Stats { memories, projects, db_bytes, hub: hub_name()?, synced_at: last_sync(path)? })
         }
+        .Sync { host } => {
+            if host is .Some(name) { set_hub(db_path()?, name)? }
+            std.json.encode(sync(db_path()?)?)
+        }
+        .Merge => answer_sync(db_path()?, text_or_stdin(.None)?)?
         .Tokenize { text } => {
             let tok = Tokenizer.open(model_dir()?)?
             defer Tokenizer.close(move tok)
@@ -396,7 +408,7 @@ priv fn call_tool(call: mcp.Tool.Call, engine: Engine) -> str needs { std.sys.Fs
     }
 }
 
-priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc } fails { Fault } {
     let engine = Engine.open(model_dir()?)?
     defer Engine.close(move engine)
     try {
@@ -410,6 +422,7 @@ priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         .Err(e) => mcp.Tool.Result.error(e.message)
                     }
                     let _ = session.reply_tool(call.id, move out)
+                    if call.name != "recall" { sync_later()? }
                 }
                 _ => ()
             }
@@ -417,14 +430,21 @@ priv fn serve_mcp() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     } catch {
         mcp.Error { message, .. } => fail Fault { message }
         mcp.stdio.Error { message, .. } => fail Fault { message }
+        _ => ?
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
         try {
-            let out = run(cli.parse_versioned<Cli>("", VERSION, std.os.args())?)?
+            let command = cli.parse_versioned<Cli>("", VERSION, std.os.args())?
+            let changes = match command {
+                .Retain { .. } | .Forget { .. } | .Pin { .. } | .Unpin { .. } | .Move { .. } | .ImportMnemopi { .. } | .Hook => true
+                _ => false
+            }
+            let out = run(move command)?
             if !out.is_empty() { std.sys.Stdio.write_out("$out\n")? }
+            if changes { sync_later()? }
             0
         } catch {
             cli.Usage { message, code, .. } => {

@@ -191,6 +191,20 @@ async function recall(prompt: string, session: Session, ctx: Context): Promise<R
   }
 }
 
+// Brings in what other computers learned, before the first prompt is written.
+async function sync(ctx: Context) {
+  try {
+    const { hub, synced_at } = JSON.parse(await run(['bcell', 'stats'], '', RECALL_TIMEOUT)) as { hub: string | null; synced_at: number }
+    if (!hub) return
+    await run(['bcell', 'sync'], '', RETAIN_TIMEOUT).catch((error: Error) => {
+      // Being offline for a while is normal.
+      if (Date.now() / 1000 - synced_at > 2 * 86_400) ctx.ui.notify(`Memories not synced for over two days. ${error.message}`, 'warning')
+    })
+  } catch {
+    // Same as recall.
+  }
+}
+
 const textOf = (message: Message) =>
   typeof message.content === 'string'
     ? message.content
@@ -261,6 +275,7 @@ export default function (pi: Extensions) {
   })
 
   pi.on('session_start', (_event, ctx) => {
+    if (ctx.agent.kind === 'main') void sync(ctx)
     const recalls = ctx.sessionManager.getBranch().filter(entry => entry.customType === RECALL)
     if (recalls.length === 0) return
     const ids = recalls.flatMap(entry => Array.from(String(entry.content).matchAll(/^- \[.*?#(\d+)\] /gm), match => Number(match[1])))
