@@ -6,14 +6,16 @@ base="https://huggingface.co/intfloat/multilingual-e5-small/resolve/$revision"
 dir="${BCELL_HOME:-$HOME/.local/share/bcell}/models/multilingual-e5-small"
 bcell="$(cd "$(dirname "$0")/.." && pwd)/bcell"
 
+# The sha256sum of macOS has other options.
+matches() { [[ -f "$1" && "$(sha256sum <"$1" | cut -d' ' -f1)" == "$2" ]]; }
+
 fetch() { # name sha256
-  local sum="$2  $dir/$1"
-  if sha256sum --check --status <<<"$sum" 2>/dev/null; then
+  if matches "$dir/$1" "$2"; then
     echo "$1: already there"
     return
   fi
   curl -fL --progress-bar "$base/$1" -o "$dir/$1.part"
-  sha256sum --check --status <<<"$2  $dir/$1.part" || { echo "$1: checksum mismatch" >&2; exit 1; }
+  matches "$dir/$1.part" "$2" || { echo "$1: checksum mismatch" >&2; exit 1; }
   mv "$dir/$1.part" "$dir/$1"
 }
 
