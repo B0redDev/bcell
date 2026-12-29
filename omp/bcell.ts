@@ -14,6 +14,7 @@ interface Message {
 }
 interface Entry {
   customType?: string
+  content?: unknown
   message?: Message
 }
 interface Context {
@@ -62,6 +63,7 @@ interface Hit {
   id: number
   kind: 'fact' | 'pinned' | 'turn'
   project: string
+  source: string
   created_at: number
   text: string
 }
@@ -160,15 +162,29 @@ async function recallScope(cwd: string) {
   return here ? ['--project', here] : ['--all']
 }
 
-// null: the prompt is too short to search with.
-async function recall(prompt: string, cwd: string): Promise<Recalled | null | undefined> {
+interface Session {
+  prompt?: string
+  /** What the last prompt got. */
+  answer?: Promise<Recalled | undefined>
+  /** Whether a prompt was long enough to search with. */
+  opened: boolean
+  shown: Set<number>
+}
+
+// The first prompt gets the memories closest to it; a later one only facts clearly about it, of the project in use.
+async function recall(prompt: string, session: Session, ctx: Context): Promise<Recalled | undefined> {
   try {
+    const most = session.opened ? 2 : 5
+    const scope = session.opened ? ['--follow-up', '--project', await project(ctx)] : await recallScope(ctx.cwd)
     // One or two words match memories of any topic.
-    const args = ['bcell', 'recall', ...(await recallScope(cwd)), '--limit', '5', '--min-words', '3', '-']
+    const args = ['bcell', 'recall', ...scope, '--limit', String(most + session.shown.size), '--min-words', '3', '-']
     const found: Hit[] | null = JSON.parse(await run(args, prompt.slice(0, 2000), RECALL_TIMEOUT))
-    if (!found) return null
-    // The system prompt has the pinned ones.
-    const hits = found.filter(hit => hit.kind !== 'pinned')
+    if (!found) return
+    session.opened = true
+    const id = ctx.sessionManager.getSessionId()
+    // The system prompt has the pinned ones, and the conversation those saved in it.
+    const hits = found.filter(hit => hit.kind !== 'pinned' && hit.source !== id && !session.shown.has(hit.id)).slice(0, most)
+    for (const hit of hits) session.shown.add(hit.id)
     if (hits.length > 0) return { message: { customType: RECALL, display: false, content: format(hits) } }
   } catch {
     // A prompt never waits for, or fails on, its memories.
@@ -191,7 +207,7 @@ function lastTurn(messages: Message[]) {
 const result = (text: string): ToolResult => ({ content: [{ type: 'text', text }] })
 
 // Shared by every session of the process.
-const lastRecalls = new Map<string, { prompt: string; recalled?: Promise<Recalled | null | undefined> }>()
+const sessions = new Map<string, Session>()
 // Read once per session, so that the system prompt stays the same and its cache valid.
 const pinned = new Map<string, Promise<string | undefined>>()
 const sentTurns = new Set<number | bigint>()
@@ -245,19 +261,22 @@ export default function (pi: Extensions) {
   })
 
   pi.on('session_start', (_event, ctx) => {
-    if (ctx.sessionManager.getBranch().some(entry => entry.customType === RECALL))
-      lastRecalls.set(ctx.sessionManager.getSessionId(), { prompt: '' })
+    const recalls = ctx.sessionManager.getBranch().filter(entry => entry.customType === RECALL)
+    if (recalls.length === 0) return
+    const ids = recalls.flatMap(entry => Array.from(String(entry.content).matchAll(/^- \[.*?#(\d+)\] /gm), match => Number(match[1])))
+    sessions.set(ctx.sessionManager.getSessionId(), { opened: true, shown: new Set(ids) })
   })
 
-  async function recallOnce(prompt: string, ctx: Context) {
-    const session = ctx.sessionManager.getSessionId()
-    const last = lastRecalls.get(session)
+  function recallOnce(prompt: string, ctx: Context) {
+    const id = ctx.sessionManager.getSessionId()
+    const session = sessions.get(id) ?? { opened: false, shown: new Set() }
+    sessions.set(id, session)
     // omp may prepare the same prompt twice and keeps only the last answer.
-    if (last?.prompt === prompt) return last.recalled
-    if (last && (await last.recalled) !== null) return
-    const recalled = recall(prompt, ctx.cwd)
-    lastRecalls.set(session, { prompt, recalled })
-    return recalled
+    if (session.prompt !== prompt) {
+      session.prompt = prompt
+      session.answer = recall(prompt, session, ctx)
+    }
+    return session.answer
   }
 
   pi.on('before_agent_start', async (event, ctx) => {

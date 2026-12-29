@@ -121,7 +121,11 @@ got=$(hook s1 UserPromptSubmit "$repo/src" prompt "$ask" | context)
 expect "hook: the first long prompt gets its project's memories" "$got" "giovedì"
 [[ "$got" != *lunedì* ]] || fail "hook project" "a row of other leaked"
 expect "hook: the same prompt sent again gets them again" "$(hook s1 UserPromptSubmit "$repo/src" prompt "$ask" | context)" "giovedì"
-expect "hook: a later prompt does not" "$(hook s1 UserPromptSubmit "$repo/src" prompt "e in che giorno chiudiamo le modifiche al codice?" | context)" "nothing"
+retain aurora "Il logo di Aurora è un arco viola su fondo scuro." >/dev/null
+expect "hook: a later prompt gets a fact clearly about it" "$(hook s1 UserPromptSubmit "$repo/src" prompt "di che colore era il logo di Aurora?" | context)" "arco viola"
+expect "hook: the same one sent again too" "$(hook s1 UserPromptSubmit "$repo/src" prompt "di che colore era il logo di Aurora?" | context)" "arco viola"
+expect "hook: but never a fact it has seen" "$(hook s1 UserPromptSubmit "$repo/src" prompt "allora rifai il logo di Aurora con quel colore" | context)" "nothing"
+expect "hook: nor memories that are only near" "$(hook s1 UserPromptSubmit "$repo/src" prompt "e in che giorno chiudiamo le modifiche al codice?" | context)" "nothing"
 expect "hook: outside a repository every project is searched" "$(hook s2 UserPromptSubmit "$BCELL_HOME/work/plain" prompt "$ask" | context)" "lunedì"
 expect "hook: the end of a turn answers with JSON" "$(hook s1 Stop "$repo" last_assistant_message "Il mercoledì a mezzogiorno, così resta il pomeriggio per le prove.")" "{}"
 expect "hook: the turn is saved in its project" "$(./bcell list --project aurora --kind turn | json 'x[0]["project"], x[0]["source"], x[0]["text"]')" "('aurora', 's1', 'User: e in che giorno chiudiamo le modifiche al codice?"

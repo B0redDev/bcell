@@ -23,6 +23,7 @@ priv enum Cli {
     Recall {
         @cli.Command(value_name: "P", help: "Search this project and the global memories") project: Option<str>
         @cli.Command(help: "Search every project") all: bool
+        @cli.Command(help: "Only facts clearly about QUERY, for a prompt in the middle of a session") follow_up: bool
         @cli.Command(default: "8", value_name: "N", help: "Most memories to print") limit: u64
         @cli.Command(default: "0", value_name: "N", help: "Print null when QUERY has fewer words, common ones aside; a question needs one less") min_words: u64
         @cli.Command(positional: true, value_name: "QUERY", help: "Query; omitted or - reads standard input") query: Option<str>
@@ -166,13 +167,13 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             defer Engine.close(move engine)
             std.json.encode(retain(db_path()?, engine, origin, input)?)
         }
-        .Recall { project, all, limit, min_words, query } => {
+        .Recall { project, all, follow_up: later, limit, min_words, query } => {
             let input = text_or_stdin(query)?
             if !has_words(input, min_words) { return "null" }
             let engine = Engine.open(model_dir()?)?
             defer Engine.close(move engine)
             let scope = Scope { project: project ?? "", all, limit, min_cosine: min_cosine()? }
-            std.json.encode(recall(db_path()?, engine, scope, input)?)
+            std.json.encode(if later { follow_up(db_path()?, engine, scope, input)? } else { recall(db_path()?, engine, scope, input)? })
         }
         .List { project, kind, pinned, limit } => {
             let all = project is .None

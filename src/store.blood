@@ -17,6 +17,9 @@ priv const UNSURE: f64 = 0.018
 /// Part of the query's words a row must share, each weighted by how rare it is.
 priv const MIN_SHARED: f64 = 0.4
 
+/// The same in the middle of a session, for a fact of the open project: there, being close is almost enough.
+priv const MIN_SHARED_FOLLOW_UP: f64 = 0.1
+
 priv const OPEN_PROJECT_MARGIN: f64 = 0.04
 priv const NAMED_PROJECT_MARGIN: f64 = 0.02
 
@@ -366,6 +369,34 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
         for best in facts_first(facts, turns, unsure, scope.limit) {
             let .Some(dense) = cosines.get_view(best.id) else { continue }
             if load_hit(mut store.db, best.id, best.value, dense.value)? is .Some(hit) { hits.push(hit) }
+        }
+        hits
+    } catch { e => fail db_fault(e) }
+}
+
+/// The facts clearly about `query`, closest first, for a prompt in the middle of a session: a wrong one there distracts
+/// from work under way. Pinned facts are left out, because the session has them.
+pub fn follow_up(path: str, engine: Engine, scope: Scope, query: str) -> Vec<Hit> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if query.trim_view().is_empty() || !db_exists(path)? { return [] }
+    clear_facts(path, scope, query, embed(engine, query, true))?
+}
+
+priv fn clear_facts(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs { std.sys.Fs } fails { Fault } {
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let rows = scan_vectors(mut store.db, scope, vec)?
+        rows.retain { r => r.fact && r.value >= scope.min_cosine }
+        sort_best(mut rows)
+        let hits: Vec<Hit> = []
+        let shared = lexical_scores(mut store.db, query_terms(query))?
+        for r in rows {
+            if hits.len() == scope.limit { break }
+            let .Some(found) = shared.lookup(r.id) else { continue }
+            let .Some(hit) = load_hit(mut store.db, r.id, r.value, r.value)? else { continue }
+            let open = !scope.all && !hit.project.is_empty()
+            let enough = if open { found.share >= MIN_SHARED_FOLLOW_UP } else { found.terms >= 2 && found.share >= MIN_SHARED }
+            if enough && hit.kind == "fact" { hits.push(hit) }
         }
         hits
     } catch { e => fail db_fault(e) }

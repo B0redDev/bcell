@@ -268,6 +268,30 @@ test "a session gets its own pinned facts and the global ones, never too many" {
     }
 }
 
+priv fn ids(hits: Vec<Hit>) -> Vec<i64> { [h.id for h in hits] }
+
+test "a later prompt gets only facts clearly about it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        let own = put(path, "demo", "Le ventole si regolano da Aurora.", 0)?.ids[0]
+        let global = put(path, "", "Le ventole di Mario sono dieci.", 0)?.ids[0]
+        let _ = put(path, "other", "Zefiro si spegne stanotte.", 0)?
+        let far = put(path, "demo", "Il pacco arriva stanotte.", 10)?.ids[0]
+        let turn = Origin { project: "demo", kind: "turn", source: "", created_at: 1000 }
+        let _ = insert_chunks(path, turn, ["User: sono rumorose"], [axis_vec(0, 0.0)])?
+        // One word in common is enough in the open project, not for a global fact.
+        assert ids(clear_facts(path, in_project("demo"), "ventole rumorose stanotte", axis_vec(0, 0.1))?) == [own]
+        assert ids(clear_facts(path, in_project("demo"), "quante ventole Mario", axis_vec(0, 0.1))?) == [global, own]
+        // Close without a word in common, or the word without being close.
+        assert clear_facts(path, in_project("demo"), "rumore di notte", axis_vec(0, 0.1))?.is_empty()
+        assert clear_facts(path, in_project("demo"), "ventole rumorose stanotte", axis_vec(20, 0.0))?.is_empty()
+        assert pin(path, true, [own, far])? == 2
+        assert clear_facts(path, in_project("demo"), "ventole rumorose stanotte", axis_vec(0, 0.1))?.is_empty()
+    }
+}
+
 test "one backup per day, the last seven, and no other file is touched" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("bcell")?

@@ -6,6 +6,8 @@ namespace bcell
 priv const MIN_PROMPT_WORDS: u64 = 3
 priv const MAX_PROMPT_BYTES: u64 = 2000
 priv const HOOK_MEMORIES: u64 = 5
+/// Facts a later prompt gets at most.
+priv const FOLLOW_UP_FACTS: u64 = 2
 /// Shortest turn worth saving.
 priv const MIN_TURN_BYTES: u64 = 80
 priv const SESSION_NS: i64 = 30 * DAY_NS
@@ -19,11 +21,15 @@ priv struct HookEvent {
     last_assistant_message: Option<str>
 }
 
-/// What the end of a turn needs to know about its start.
+/// What the next event needs to know about the last prompt.
 @derive(std.Json)
 priv struct HookSession {
     prompt: str
-    recalled: bool
+    /// Whether an earlier prompt was long enough to search with.
+    opened: bool
+    /// Memories given before this prompt, and with it.
+    shown: Vec<i64>
+    given: Vec<i64>
 }
 
 /// The name of the git repository that holds `dir`, in lowercase. Every worktree has the name of its main checkout.
@@ -54,6 +60,9 @@ priv fn main_checkout(at: str, git: str) -> str needs { std.sys.Fs } fails { Fau
 }
 
 priv fn folder_name(path: str) -> str { std.text.ascii_lower_str(std.path.file_name(path) ?? path) }
+
+/// Where the memories of a session in `dir` go: its repository, or the folder itself outside one.
+priv fn project_of(dir: str) -> str needs { std.sys.Fs } fails { Fault } { repository_of(dir)? ?? folder_name(dir) }
 
 /// What a session in `dir` recalls: its repository and the global memories, or every project outside one.
 priv fn scope_of(dir: str, limit: u64) -> Scope needs { std.sys.Fs, std.sys.Env } fails { Fault } {
@@ -127,24 +136,38 @@ priv fn context_answer(event: str, context: str) -> str {
     "{\"hookSpecificOutput\":{\"hookEventName\":\"$event\",\"additionalContext\":${std.json.encode(context)}}}"
 }
 
-/// Memories for the first prompt of a session that is long enough to search with.
+/// Memories for the first prompt of a session that is long enough to search with, and for a later one the facts
+/// clearly about it that the session has not seen.
 priv fn on_prompt(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fault } {
     // The session file must not hold a secret either.
     let prompt = mask_secrets(event.prompt ?? "").text
-    let before = read_session(path) ?? HookSession { prompt: "", recalled: false }
-    // An interrupted prompt loses its memories, and comes again when it is sent again.
-    let wanted = (!before.recalled || before.prompt == prompt) && has_words(prompt, MIN_PROMPT_WORDS)
+    let now = read_session(path) ?? HookSession { prompt: "", opened: false, shown: [], given: [] }
+    // An interrupted prompt loses its memories, and gets them again when it is sent again.
+    if now.prompt != prompt {
+        now.opened = now.opened || has_words(now.prompt, MIN_PROMPT_WORDS)
+        now.shown.append_copy(now.given)
+        now.prompt = prompt.clone()
+    }
+    now.given = []
     let answer = "{}"
-    if wanted {
+    if has_words(prompt, MIN_PROMPT_WORDS) {
         let engine = Engine.open(model_dir()?)?
         defer Engine.close(move engine)
         let query = prompt[..prompt.floor_char_boundary(std.num.min(prompt.len(), MAX_PROMPT_BYTES))]
-        let hits = recall(db_path()?, engine, scope_of(event.cwd, HOOK_MEMORIES)?, query)?
+        let hits = if now.opened {
+            let scope = Scope { project: project_of(event.cwd)?, all: false, limit: now.shown.len() + FOLLOW_UP_FACTS, min_cosine: min_cosine()? }
+            follow_up(db_path()?, engine, scope, query)?
+        } else {
+            recall(db_path()?, engine, scope_of(event.cwd, HOOK_MEMORIES)?, query)?
+        }
+        hits.retain { h => !now.shown.contains(h.id) }
+        if now.opened { hits.truncate(FOLLOW_UP_FACTS) }
         if !hits.is_empty() {
+            now.given = [h.id for h in hits]
             answer = context_answer("UserPromptSubmit", memories_text(hits))
         }
     }
-    write_session(path, HookSession { prompt: prompt.clone(), recalled: before.recalled || wanted })?
+    write_session(path, now)?
     answer
 }
 
@@ -170,7 +193,7 @@ priv fn on_stop(event: HookEvent, path: str) -> str needs { std.sys.Fs, std.sys.
     let reply = (event.last_assistant_message ?? "").trim()
     if question.is_empty() || reply.is_empty() || question.len() + reply.len() < MIN_TURN_BYTES { return "{}" }
     let origin = Origin {
-        project: repository_of(event.cwd)? ?? folder_name(event.cwd)
+        project: project_of(event.cwd)?
         kind: "turn"
         source: event.session_id.clone()
         created_at: now_seconds()
