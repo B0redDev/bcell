@@ -235,7 +235,7 @@ priv fn run(move command: Cli) -> str needs { std.sys.Fs, std.sys.Env, std.sys.S
             if host is .Some(name) { set_hub(db_path()?, name)? }
             std.json.encode(sync(db_path()?)?)
         }
-        .Merge => answer_sync(db_path()?, text_or_stdin(.None)?)?
+        .Merge => answer_sync(db_path()?, this_computer(), text_or_stdin(.None)?)?
         .Tokenize { text } => {
             let tok = Tokenizer.open(model_dir()?)?
             defer Tokenizer.close(move tok)

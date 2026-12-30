@@ -1,0 +1,362 @@
+/// The map of the browser: the computers in the middle, the projects around them, and every memory near its project and
+/// tied to the ones closest in meaning.
+namespace bcell
+
+/// ponytail: every pair repels, so the newest ones only; a quadtree if anyone wants to see more at once
+priv const MAPPED: u64 = 2_000
+/// Steps after which the map stands still.
+priv const STEPS: u64 = 120
+/// How much wider than tall a unit may get to fill the window.
+priv const STRETCH: f32 = 1.7
+priv const MAX_ZOOM: f32 = 12.0
+
+/// A computer that shares these memories.
+pub struct Brain {
+    name: str
+    note: str
+}
+
+pub struct Mind {
+    /// The hub first.
+    brains: Vec<Brain>
+    projects: Vec<str>
+    /// Places in the browser's memories.
+    places: Vec<u64>
+    /// Index in `projects` of each memory.
+    owners: Vec<u64>
+    /// Pairs of indices in `places`.
+    links: Vec<(u64, u64)>
+    /// Where the projects are, then the memories, around the computers at 0, 0.
+    xs: Vec<f32>
+    ys: Vec<f32>
+    /// Steps still to do.
+    left: u64
+    zoom: f32
+    /// The same in dots of the window, as last painted.
+    at: Vec<(f32, f32)>
+}
+
+priv fn empty_mind() -> Mind {
+    Mind { brains: [], projects: [], places: [], owners: [], links: [], xs: [], ys: [], left: 0, zoom: 1.0, at: [] }
+}
+
+/// `names` holds the project of each memory in `places`.
+priv fn new_mind(move brains: Vec<Brain>, move places: Vec<u64>, names: [str], move links: Vec<(u64, u64)>) -> Mind {
+    let sizes: Map<str, u64> = Map.new()
+    for name in names { sizes.insert(name.clone(), (sizes.lookup(name) ?? 0) + 1) }
+    let projects: Vec<str> = []
+    sizes.for_each { name, _ => projects.push(name.clone()) }
+    projects.sort_by { a, b =>
+        let (x, y) = (sizes.lookup(a) ?? 0, sizes.lookup(b) ?? 0)
+        if x == y { a.cmp(b) } else { y.cmp(x) }
+    }
+    let index: Map<str, u64> = Map.new()
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let radius = std.f32.sqrt(names.len().to_f32())
+    // Golden angles: neighbors in size start far from each other.
+    for i in 0..projects.len() {
+        index.insert(projects[i].clone(), i)
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * 2.399_963)
+        xs.push(cos * radius * 0.7)
+        ys.push(sin * radius * 0.7)
+    }
+    let owners: Vec<u64> = [index.lookup(name) ?? 0 for name in names]
+    for i in 0..owners.len() {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * 2.399_963)
+        let away = std.f32.sqrt(i.to_f32() + 1.0) * 0.3
+        let (x, y) = (xs[owners[i]], ys[owners[i]])
+        xs.push(x + cos * away)
+        ys.push(y + sin * away)
+    }
+    let at: Vec<(f32, f32)> = [(0.0f32, 0.0f32) for _ in 0..xs.len()]
+    Mind { brains: move brains, projects: move projects, places: move places, owners, links: move links, xs, ys, left: STEPS, zoom: 1.0, at }
+}
+
+/// One step towards rest: all repel each other as 1 / distance, and springs pull to the middle, to the project and
+/// along the links. That push and that pull balance in even discs.
+priv fn settle(mut m: Mind) {
+    if m.left == 0 { return }
+    m.left -= 1
+    let n = m.xs.len()
+    let first = m.projects.len()
+    let fx: Vec<f32> = [0.0f32 for _ in 0..n]
+    let fy: Vec<f32> = [0.0f32 for _ in 0..n]
+    for i in 0..n {
+        let (x, y) = (m.xs[i], m.ys[i])
+        let (sx, sy) = (0.0f32, 0.0f32)
+        for j in i + 1..n {
+            let dx = x - m.xs[j]
+            let dy = y - m.ys[j]
+            let push = 1.0f32 / (dx * dx + dy * dy + 0.05)
+            sx += dx * push
+            sy += dy * push
+            fx[j] -= dx * push
+            fy[j] -= dy * push
+        }
+        fx[i] += sx - x
+        fy[i] += sy - y
+    }
+    // One project alone gathers around the computers.
+    for i in 0..if first > 1 { m.owners.len() } else { 0 } {
+        let (node, project) = (first + i, m.owners[i])
+        pull(m, mut fx, mut fy, node, project, 2.5)
+    }
+    for (a, b) in m.links {
+        // Projects stay apart even when much ties them.
+        let force: f32 = if m.owners[a] == m.owners[b] { 0.5 } else { 0.05 }
+        pull(m, mut fx, mut fy, first + a, first + b, force)
+    }
+    let most = std.f32.sqrt(n.to_f32()) * 0.15 * m.left.to_f32() / STEPS.to_f32() + 0.01
+    for i in 0..n {
+        let size = std.f32.max(std.f32.hypot(fx[i], fy[i]) * 0.1, 0.000_1)
+        let part = 0.1f32 * std.f32.min(most / size, 1.0)
+        m.xs[i] += fx[i] * part
+        m.ys[i] += fy[i] * part
+    }
+}
+
+priv fn pull(m: Mind, mut fx: Vec<f32>, mut fy: Vec<f32>, a: u64, b: u64, force: f32) {
+    let dx = (m.xs[b] - m.xs[a]) * force
+    let dy = (m.ys[b] - m.ys[a]) * force
+    fx[a] += dx
+    fy[a] += dy
+    // A project has many memories: it follows them slowly.
+    let back: f32 = if b < m.projects.len() { 0.02 } else { 1.0 }
+    fx[b] -= dx * back
+    fy[b] -= dy * back
+}
+
+/// The memory among `lit`, by index in `places`, that an arrow key reaches from `from`.
+priv fn neighbor(m: Mind, from: u64, lit: Vec<bool>, right: f32, down: f32) -> Option<u64> {
+    let first = m.projects.len()
+    let best: Option<u64> = .None
+    let least = std.f32.MAX
+    for i in 0..m.places.len() {
+        if i == from || !lit[i] { continue }
+        let dx = m.at[first + i].0 - m.at[first + from].0
+        let dy = m.at[first + i].1 - m.at[first + from].1
+        let ahead = dx * right + dy * down
+        let aside = std.f32.abs(dx * down) + std.f32.abs(dy * right)
+        // Within 60 degrees of the key's direction.
+        if ahead <= 0.0 || aside > ahead * 1.73 { continue }
+        let cost = ahead + aside * 2.0
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Marks in `dots`, 2 x 4 a cell, the line between two places in dots: one dot out of `every`, and their cells in
+/// `inks`.
+priv fn trace(mut dots: Vec<u8>, mut inks: Vec<u32>, w: u64, h: u64, from: (f32, f32), to: (f32, f32), every: u64, ink: u32) {
+    let dx = to.0 - from.0
+    let dy = to.1 - from.1
+    let steps = std.num.max(std.f32.max(std.f32.abs(dx), std.f32.abs(dy)).to_u64(), 1)
+    let (right, bottom) = ((w * 2).to_f32(), (h * 4).to_f32())
+    for i in 0..=steps {
+        if i % every != 0 { continue }
+        let t = i.to_f32() / steps.to_f32()
+        let x = from.0 + dx * t
+        let y = from.1 + dy * t
+        if x < 0.0 || y < 0.0 || x >= right || y >= bottom { continue }
+        let (col, row) = (x.to_u64(), y.to_u64())
+        let cell = row / 4 * w + col / 2
+        dots[cell] |= 1u8 << (row % 4 * 2 + col % 2).to_u8()
+        inks[cell] = ink
+    }
+}
+
+/// Paints the map in `area`; `lit` are the memories the list would show, `open` the chosen one, both by index in
+/// `places`.
+priv fn paint_mind(mut g: terminal.Grid, area: ui.tokens.Area, mut m: Mind, memories: Vec<Hit>, lit: Vec<bool>, open: Option<u64>, c: Colors, go: u32) {
+    let (w, h) = (area.w.to_u64(), area.h.to_u64())
+    let first = m.projects.len()
+    let (wide, tall) = (1.0f32, 1.0f32)
+    for i in 0..m.xs.len() {
+        wide = std.f32.max(wide, std.f32.abs(m.xs[i]))
+        tall = std.f32.max(tall, std.f32.abs(m.ys[i]))
+    }
+    let across = (w.to_f32() - 4.0) / wide
+    let down = (h.to_f32() * 2.0 - 4.0) / tall
+    let even = std.f32.min(across, down)
+    let (sx, sy) = (std.f32.min(across, even * STRETCH) * m.zoom, std.f32.min(down, even * STRETCH) * m.zoom)
+    // Zooming keeps the chosen memory where it is on the screen.
+    let still = 1.0f32 - 1.0 / m.zoom
+    let (mx, my) = if open is .Some(i) { (m.xs[first + i] * still, m.ys[first + i] * still) } else { (0.0f32, 0.0f32) }
+    let middle = (w.to_f32() - mx * sx, h.to_f32() * 2.0 - my * sy)
+    let edge = (w.to_f32() * m.zoom, h.to_f32() * 2.0 * m.zoom)
+    let room = brains_room(area, m.brains)
+    for i in 0..m.xs.len() {
+        let (x, y) = around((m.xs[i] * sx, m.ys[i] * sy), room, edge)
+        m.at[i] = (middle.0 + x, middle.1 + y)
+    }
+
+    terminal.push_clip(mut g, area)
+    defer terminal.pop_clip(mut g)
+    // A cell has one color, that of its last line: links between projects, inside one, then those of the open memory.
+    let dots: Vec<u8> = [0u8 for _ in 0..w * h]
+    let inks: Vec<u32> = [0u32 for _ in 0..w * h]
+    for i in 0..first { trace(mut dots, mut inks, w, h, middle, m.at[i], 3, c.line) }
+    for layer in 0..3 {
+        for (a, b) in m.links {
+            let (of, to) = (m.owners[a], m.owners[b])
+            let mine = if open == .Some(a) || open == .Some(b) { 2 } else if of == to { 1 } else { 0 }
+            if mine != layer || (mine < 2 && !(lit[a] && lit[b])) { continue }
+            let ink = if mine == 2 { go } else if mine == 1 { mix(name_color(m.projects[of]), c.surface, 120) } else { c.line }
+            trace(mut dots, mut inks, w, h, m.at[first + a], m.at[first + b], if mine == 0 { 3 } else { 1 }, ink)
+        }
+    }
+    for i in 0..w * h {
+        let mask = dots[i]
+        let ink = inks[i]
+        if mask == 0 { continue }
+        let (x, y) = (area.x.to_u64() + i % w, area.y.to_u64() + i / w)
+        // Fonts have braille even where a terminal draws no octants, and `put_braille` would round it to quadrants.
+        if g.glyphs is .Ascii { terminal.put_braille(mut g, x, y, mask, pen(ink, c.surface)) } else { terminal.put_char(mut g, x, y, std.text.Char(terminal.braille_char(mask)), pen(ink, c.surface)) }
+    }
+
+    // What matters more is drawn later: memories a search left out, conversations, then facts.
+    for layer in 0..3 {
+        for i in 0..m.places.len() {
+            let hit: view Hit = memories[m.places[i]]
+            let mine: u64 = if !lit[i] { 0 } else if hit.kind == "turn" { 1 } else { 2 }
+            if mine != layer { continue }
+            let glyph: u32 = if hit.kind == "pinned" { 0x25c6 } else if hit.kind == "fact" { 0x25cf } else { 0x2022 }
+            let ink = if layer == 0 { c.line } else { name_color(m.projects[m.owners[i]]) }
+            put_glyph(mut g, area, m.at[first + i], glyph, pen(ink, c.surface))
+        }
+    }
+
+    let taken: Vec<ui.tokens.Area> = []
+    paint_brains(mut g, area, m.brains, middle, mut taken, c, go)
+    let of = if open is .Some(i) { m.owners[i] } else { first }
+    // The chosen memory's project first, then the larger ones: a label with no room is left out.
+    if of < first { paint_label(mut g, area, m.at[of], m.projects[of], mut taken, bold(c.surface, name_color(m.projects[of]))) }
+    for i in 0..first {
+        if i != of { paint_label(mut g, area, m.at[i], m.projects[i], mut taken, bold(name_color(m.projects[i]), c.surface)) }
+    }
+    if open is .Some(i) { put_glyph(mut g, area, m.at[first + i], 0x25c9, pen(c.ink, c.surface)) }
+}
+
+priv fn put_glyph(mut g: terminal.Grid, area: ui.tokens.Area, at: (f32, f32), glyph: u32, style: terminal.Style) {
+    if at.0 < 0.0 || at.1 < 0.0 { return }
+    let (col, row) = ((at.0 / 2.0).to_u64(), (at.1 / 4.0).to_u64())
+    if col < area.w.to_u64() && row < area.h.to_u64() { terminal.put_char(mut g, area.x.to_u64() + col, area.y.to_u64() + row, std.text.Char(glyph), style) }
+}
+
+/// Moves a place, in dots from the middle, out of the `room` of the computers: what was between the middle and the
+/// `edge` of the window spreads between the room and the edge.
+priv fn around(at: (f32, f32), room: (f32, f32), edge: (f32, f32)) -> (f32, f32) {
+    let far = std.f32.max(std.f32.max(std.f32.abs(at.0) / room.0, std.f32.abs(at.1) / room.1), 0.001)
+    let end = far / std.f32.max(std.f32.max(std.f32.abs(at.0) / edge.0, std.f32.abs(at.1) / edge.1), 0.000_1)
+    if end <= 1.0 { return at }
+    let part = std.f32.sqrt(1.0f32 + far * far * (1.0f32 - 1.0 / (end * end))) / far
+    (at.0 * part, at.1 * part)
+}
+
+/// Whether the window has room for the computers at the sides of the hub, or only for the hub.
+priv fn fits_all(area: ui.tokens.Area, brains: Vec<Brain>) -> bool { area.w >= 58 && (brains.len() <= 3 || area.h >= 24) }
+
+/// Dots the computers take from the middle to each side, and up and down.
+priv fn brains_room(area: ui.tokens.Area, brains: Vec<Brain>) -> (f32, f32) {
+    if brains.len() < 2 || !fits_all(area, brains) { return (12.0, 16.0) }
+    (54.0, if brains.len() <= 3 { 16.0 } else { 46.0 })
+}
+
+/// The faces of the computers: the hub in the middle, the others around it, each tied to it.
+priv fn paint_brains(mut g: terminal.Grid, area: ui.tokens.Area, brains: Vec<Brain>, middle: (f32, f32), mut taken: Vec<ui.tokens.Area>, c: Colors, go: u32) {
+    if brains.is_empty() { return }
+    let (left, top) = (area.x.to_i64(), area.y.to_i64())
+    let col = left + (middle.0 / 2.0).to_i64()
+    let row = top + (middle.1 / 4.0).to_i64()
+    if fits_all(area, brains) {
+        let others = brains.len() - 1
+        for i in 0..others {
+            // From the left, clockwise: names are wide, so the first two go to the sides.
+            let (sin, cos) = std.f32.sin_cos(std.f32.PI + i.to_f32() * 2.0 * std.f32.PI / others.to_f32())
+            let (x, y) = (col + (cos * 17.0).to_i64(), row + (sin * 8.0).to_i64())
+            let steps: i64 = 24
+            for s in 0..steps {
+                let (px, py) = (col + (x - col) * s / steps, row + (y - row) * s / steps)
+                put_signed(mut g, px, py, "•", pen(go, c.surface))
+            }
+            paint_brain(mut g, area, x, y, brains[i + 1], mut taken, c)
+        }
+    }
+    paint_brain(mut g, area, col, row, brains[0], mut taken, c)
+}
+
+priv fn paint_brain(mut g: terminal.Grid, area: ui.tokens.Area, x: i64, y: i64, brain: Brain, mut taken: Vec<ui.tokens.Area>, c: Colors) {
+    let name = terminal.sanitize(brain.name)
+    let width = std.num.max(std.num.max(name.str_width(), brain.note.str_width()), 7).to_i64()
+    let (left, top) = (x - width / 2 - 1, y - 3)
+    let (right, bottom) = (area.x.to_i64() + area.w.to_i64(), area.y.to_i64() + area.h.to_i64())
+    // Half a face says nothing: it waits until the whole of it is in view.
+    if left < area.x.to_i64() || top < area.y.to_i64() || left + width + 2 > right || top + 6 > bottom { return }
+    let box = terminal.rect(left.to_u64(), top.to_u64(), (width + 2).to_u64(), 6)
+    terminal.clear_rect(mut g, box, pen(c.ink, c.surface))
+    avatar(mut g, (x - 3).to_u64(), top.to_u64(), brain.name, c.surface)
+    put_signed(mut g, x - name.str_width().to_i64() / 2, top + 4, name, bold(c.ink, c.surface))
+    put_signed(mut g, x - brain.note.str_width().to_i64() / 2, top + 5, brain.note, pen(c.muted, c.surface))
+    taken.push(box)
+}
+
+priv fn put_signed(mut g: terminal.Grid, x: i64, y: i64, s: str, style: terminal.Style) { let _ = terminal.put_str_signed(mut g, x, y, s, style) }
+
+priv fn paint_label(mut g: terminal.Grid, area: ui.tokens.Area, at: (f32, f32), name: str, mut taken: Vec<ui.tokens.Area>, style: terminal.Style) {
+    if at.0 < 0.0 || at.1 < 0.0 { return }
+    let text = " ${terminal.sanitize(name)} "
+    let width = text.str_width()
+    let (w, h) = (area.w.to_u64(), area.h.to_u64())
+    let (col, row) = ((at.0 / 2.0).to_u64(), (at.1 / 4.0).to_u64())
+    if width > w || col >= w || row >= h { return }
+    let x = area.x.to_u64() + std.num.min(col - std.num.min(col, width / 2), w - width)
+    let box = terminal.rect(x, area.y.to_u64() + row, width, 1)
+    for other in taken { if overlap(box, other) { return } }
+    let _ = terminal.put_str(mut g, x, area.y.to_u64() + row, text, style)
+    taken.push(box)
+}
+
+priv fn overlap(a: ui.tokens.Area, b: ui.tokens.Area) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// `ink` over `ground`, `part` of 255 of it.
+priv fn mix(ink: u32, ground: u32, part: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let (a, b) = ((ink >> shift) & 255, (ground >> shift) & 255)
+        out |= ((a * part + b * (255 - part)) / 255) << shift
+    }
+    out
+}
+
+/// "5 min ago", or a note that there was no sync yet.
+priv fn since(at: i64, now: i64) -> str {
+    let seconds = std.num.max(now - at, 0)
+    if at == 0 { return "never synced" }
+    if seconds < 60 { return "just now" }
+    if seconds < 3_600 { return "${seconds / 60} min ago" }
+    if seconds < 2 * 86_400 { return "${seconds / 3_600} h ago" }
+    "${seconds / 86_400} days ago"
+}
+
+/// The computers to draw, the hub first. `hub` is its ssh name, or none when `here` is the hub or alone.
+priv fn brains_of(known: Vec<Computer>, here: str, hub: Option<str>, synced: i64, now: i64) -> Vec<Brain> {
+    let others: Vec<Computer> = [c.clone() for c in known if !c.hub && c.name != here]
+    let out: Vec<Brain> = []
+    if hub is .Some(alias) {
+        let name = alias.clone()
+        // An older hub does not say its own name.
+        for c in known { if c.hub { name = c.name.clone() } }
+        out.push(Brain { name, note: "hub" })
+        out.push(Brain { name: here.clone(), note: "this one, ${since(synced, now)}" })
+    } else {
+        out.push(Brain { name: here.clone(), note: if others.is_empty() { "this one" } else { "hub, this one" } })
+    }
+    for c in others { out.push(Brain { name: c.name.clone(), note: since(c.at, now) }) }
+    out
+}

@@ -296,3 +296,20 @@ test "one backup per day, the last seven, and no other file is touched" {
         assert std.sys.Fs.read_text(std.path.join(backup, "bcell-2026-01-08.db"))? == "day one"
     }
 }
+
+test "the map links each memory to its closest ones, once a pair, and leaves the far ones alone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bcell.db")?
+        assert nearest_links(path, [1])?.is_empty()
+        let origin = Origin { project: "demo", kind: "fact", source: "", created_at: 1000 }
+        // Four close to each other, the first in the middle, and one far from all.
+        let vecs = [axis_vec(0, 0.0), axis_vec(0, 0.1), axis_vec(0, 0.2), axis_vec(0, 0.4), axis_vec(9, 0.0)]
+        let ids = insert_chunks(path, origin, ["a", "b", "c", "d", "e"], vecs)?.ids.clone()
+        assert nearest_links(path, ids)? == [(0, 1), (0, 2), (1, 2), (3, 2), (3, 1)]
+        // One forgotten meanwhile has no links.
+        assert forget(path, [ids[1]])? == 1
+        assert nearest_links(path, ids)? == [(0, 2), (0, 3), (2, 3)]
+    }
+}

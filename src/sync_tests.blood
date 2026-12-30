@@ -5,8 +5,8 @@ priv fn meet(path: str, hub: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fai
     let received: u64 = 0
     loop {
         let (progress, batch) = next_batch(path)?
-        let request = std.json.encode(Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone() })
-        let reply = std.json.decode<Reply>(answer_sync(hub, request)?) catch { _ => fail UNREADABLE }
+        let request = std.json.encode(Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone(), computer: .Some(std.path.file_name(path) ?? "") })
+        let reply = std.json.decode<Reply>(answer_sync(hub, "brain", request)?) catch { _ => fail UNREADABLE }
         take_reply(path, progress, batch, reply)?
         received += reply.changes.len()
         if !reply.lost && !reply.more && !batch.full { return received }
@@ -116,8 +116,36 @@ test "a message of another version changes nothing" {
         let dir = std.test.TempDir.with_prefix("bcell")?
         defer std.test.TempDir.close_quiet(move dir)
         let hub = dir.join("hub.db")?
-        assert (try answer_sync(hub, "{\"format\":2,\"after\":0,\"changes\":[]}")) is .Err(_)
-        assert (try answer_sync(hub, "ciao")) is .Err(_)
+        assert (try answer_sync(hub, "brain", "{\"format\":2,\"after\":0,\"changes\":[]}")) is .Err(_)
+        assert (try answer_sync(hub, "brain", "ciao")) is .Err(_)
         assert !db_exists(hub)?
+    }
+}
+
+test "each computer learns the names of the others through the hub" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (pc, mac, hub) = (dir.join("pc.db")?, dir.join("mac.db")?, dir.join("hub.db")?)
+        assert list_computers(pc)?.is_empty()
+        let _ = meet(pc, hub)?
+        let _ = meet(mac, hub)?
+        let names = [c.name.clone() for c in list_computers(mac)?]
+        names.sort()
+        assert names == ["brain", "mac.db", "pc.db"] && list_computers(mac)?[0].hub
+        // Until its own next sync the first one knows only the hub.
+        assert list_computers(pc)?.len() == 2
+    }
+}
+
+test "an older bcell, which names no computer, still syncs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bcell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let hub = dir.join("hub.db")?
+        let reply = answer_sync(hub, "brain", "{\"format\":1,\"after\":0,\"changes\":[]}")?
+        assert reply.contains("\"lost\":false") && list_computers(hub)?.len() == 1
+        let old = std.json.decode<Reply>("{\"format\":1,\"after\":0,\"more\":false,\"lost\":false,\"changes\":[]}")?
+        assert old.computers is .None
     }
 }

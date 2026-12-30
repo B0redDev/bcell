@@ -107,7 +107,19 @@ Your agents take facts as true, so look at them now and then: `bcell browse` ope
 | `f` | Switches between the facts and every memory |
 | `p` | Pins or unpins a fact |
 | `x`, then `y` | Deletes a memory |
+| `m` | Turns the list into a [map](#the-map) |
 | `q` | Quits |
+
+### The map
+
+![The map: three computers in the middle, projects around them, and memories tied by lines](docs/map.png)
+
+Press `m` in the browser to see how your memories hang together. Every dot is one, near the name of its project, and a
+line ties it to the two closest to it in meaning, if they are close enough to be about the same thing. In the middle are
+the computers that share them, the hub first, with the time of their last sync.
+
+The arrows move from dot to dot, `+` and `-` zoom, `Tab` changes project, and a search lights only what it finds. The
+map holds the newest 2000 memories. A computer appears once it and the hub have a bcell that sends its name.
 
 ### Pinned facts
 
@@ -170,7 +182,7 @@ omitted or `-`. `bcell COMMAND --help` lists the options.
 | `retain TEXT` | Stores a fact, or a conversation with `--kind turn`. Returns the `similar` older facts, which it may replace, and how many secrets it `masked`. |
 | `recall QUERY` | Finds the closest memories; `--all` searches every project |
 | `list` | Prints the newest facts; `--kind turn` for conversations, `--pinned` for the pinned facts |
-| `browse` | Opens the browser |
+| `browse` | Opens the browser, with its [map](#the-map) |
 | `show ID` | Prints one memory |
 | `forget ID...` | Deletes memories |
 | `move --project P ID...` | Gives memories to another project, or makes them global without `--project` |

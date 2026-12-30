@@ -27,12 +27,23 @@ priv struct Change {
     vec: str
 }
 
+/// One that shares the memories.
+@derive(std.Json)
+pub struct Computer {
+    pub name: str
+    /// Unix seconds of its last sync.
+    pub at: i64
+    pub hub: bool
+}
+
 @derive(std.Json)
 priv struct Request {
     format: u64
     /// Place in the hub's changes up to which the sender has them.
     after: i64
     changes: Vec<Change>
+    /// The sender's name; an older bcell does not say it.
+    computer: Option<str>
 }
 
 @derive(std.Json)
@@ -43,6 +54,8 @@ priv struct Reply {
     /// The hub has fewer changes than the sender saw: it was replaced, and needs everything again.
     lost: bool
     changes: Vec<Change>
+    /// Every one the hub knows, itself included; an older hub does not say them.
+    computers: Option<Vec<Computer>>
 }
 
 @derive(std.Json)
@@ -106,6 +119,33 @@ pub fn last_sync(path: str) -> i64 needs { std.sys.Fs } fails { Fault } {
         if store.db.query("SELECT 1 FROM sqlite_master WHERE name = 'progress'")?.is_empty() { return 0 }
         read_progress(mut store.db)?.at
     } catch { e => fail db_fault(e) }
+}
+
+/// The name of this computer.
+pub fn this_computer() -> str needs { std.sys.Env } {
+    let name = std.sys.Env.hostname() catch { std.sys.IoError { .. } => return "this computer" }
+    // macOS adds it on some networks.
+    if name.ends_with(".local") { name[..name.len() - 6].clone() } else { name }
+}
+
+/// The computers that share the memories, the hub first, then the last seen.
+pub fn list_computers(path: str) -> Vec<Computer> needs { std.sys.Fs } fails { Fault } {
+    if !db_exists(path)? { return [] }
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        if store.db.query("SELECT 1 FROM sqlite_master WHERE name = 'computer'")?.is_empty() { return [] }
+        read_computers(mut store.db)?
+    } catch { e => fail db_fault(e) }
+}
+
+priv fn read_computers(mut db: bsqlite.Database) -> Vec<Computer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name, at, hub FROM computer ORDER BY hub DESC, at DESC, name")?
+    [Computer { name: text_cell(rows, r, 0), at: int_cell(rows, r, 1), hub: int_cell(rows, r, 2) == 1 } for r in 0..rows.len()]
+}
+
+priv fn write_computer(mut db: bsqlite.Database, c: Computer) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR REPLACE INTO computer (name, at, hub) VALUES (?, ?, ?)", [bsqlite.OwnedVal.text(c.name), .Int(c.at), bsqlite.OwnedVal.bool(c.hub)])?
 }
 
 /// Notes that the memory `hash` changed now.
@@ -181,8 +221,8 @@ priv fn apply_changes(mut db: bsqlite.Database, changes: [Change]) needs { std.s
     }
 }
 
-/// The hub's side: takes the changes in `input` and answers with those the sender does not have.
-pub fn answer_sync(path: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// The side of the hub, `here`: takes the changes in `input` and answers with those the sender does not have.
+pub fn answer_sync(path: str, here: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let request = std.json.decode<Request>(input) catch { _ => fail Fault { message: "merge expects a message of bcell sync on standard input" } }
     check_format(request.format)?
     let store = open_writer(path)?
@@ -193,7 +233,12 @@ pub fn answer_sync(path: str, input: str) -> str needs { std.sys.Fs, std.sys.Clo
             // Read before the sender's own changes are here, so that they don't go back to it.
             let news = changes_after(mut db, if lost { 0 } else { request.after })?
             apply_changes(mut db, request.changes)?
-            Reply { format: SYNC_FORMAT, after: if news.full { news.last } else { last_place(mut db)? }, more: news.full, lost, changes: news.changes }
+            if request.computer is .Some(name) { write_computer(mut db, Computer { name: name.clone(), at: now_seconds(), hub: false })? }
+            write_computer(mut db, Computer { name: here.clone(), at: now_seconds(), hub: true })?
+            Reply {
+                format: SYNC_FORMAT, after: if news.full { news.last } else { last_place(mut db)? }, more: news.full, lost, changes: news.changes
+                computers: .Some(read_computers(mut db)?)
+            }
         }?
         std.json.encode(reply)
     } catch {
@@ -216,7 +261,7 @@ pub fn sync(path: str) -> Synced needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
     let done = Synced { hub: hub.clone(), sent: 0, received: 0 }
     loop {
         let (progress, batch) = next_batch(path)?
-        let reply = ask_hub(hub, Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone() })?
+        let reply = ask_hub(hub, Request { format: SYNC_FORMAT, after: progress.received, changes: batch.changes.clone(), computer: .Some(this_computer()) })?
         take_reply(path, progress, batch, reply)?
         if !reply.lost { done.sent += batch.changes.len() }
         done.received += reply.changes.len()
@@ -240,6 +285,10 @@ priv fn take_reply(path: str, progress: Progress, batch: Batch, reply: Reply) ne
         store.db.transaction_immediate() { mut db =>
             let quiet = last_place(mut db)? == batch.last
             apply_changes(mut db, reply.changes)?
+            if reply.computers is .Some(all) {
+                let _ = db.exec("DELETE FROM computer")?
+                for c in all { write_computer(mut db, c)? }
+            }
             // What just came from the hub need not go back, unless something else changed here meanwhile.
             let sent = if reply.lost { 0 } else if quiet { last_place(mut db)? } else { batch.last }
             save_progress(mut db, Progress { sent, received: reply.after, at: now_seconds() })?

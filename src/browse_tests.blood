@@ -125,3 +125,87 @@ test "an empty store and a hostile text paint" {
     paint(mut g, mut odd, DARK)
     assert odd.scroll < 60
 }
+
+priv fn mapped() -> Browser {
+    let b = sample()
+    let _ = press(mut b, "m")
+    let places = b.mapped_places()
+    b.draw_map([Brain { name: "attic", note: "hub" }, Brain { name: "laptop", note: "this one" }], move places, [(0, 1)])
+    for _ in 0..STEPS { settle(mut b.mind) }
+    b
+}
+
+test "m turns the list into the map and esc turns it back" {
+    let b = mapped()
+    let g = terminal.new_grid(160, 45)
+    paint(mut g, mut b, DARK)
+    for part in ["attic", "laptop", "this one", " clot ", " hemog ", " global ", "3 facts, 1 link", "◉"] { assert grid_text(g).contains(part) }
+    assert b.mind.left == 0
+    assert b.on_key(terminal.KEY_ESCAPE, 0) == .Nothing && !b.mapped
+    paint(mut g, mut b, DARK)
+    assert !grid_text(g).contains("attic")
+}
+
+test "arrows on the map open the memory in their direction, among those a search found" {
+    let b = mapped()
+    let first = b.mind.projects.len()
+    for (i, x) in [(0u64, 0.0f32), (1, 5.0), (2, 9.0)] {
+        b.mind.at[first + i] = (x, 0.0)
+    }
+    let _ = b.on_key(terminal.KEY_RIGHT, 0)
+    assert b.cursor == 1 && b.project == 0
+    let _ = b.on_key(terminal.KEY_UP, 0)
+    assert b.cursor == 1
+    let _ = press(mut b, "ll")
+    assert b.cursor == 2
+    b.query = "brevi"
+    b.show_found([5, 1])
+    let _ = b.on_key(terminal.KEY_RIGHT, 0)
+    assert b.memories[b.shown[b.cursor]].id == 1
+}
+
+test "a key right after a memory is forgotten does not use the old map" {
+    let b = mapped()
+    b.remove_open()
+    assert press(mut b, "lj+") == .Nothing && b.stale
+    let g = terminal.new_grid(160, 45)
+    paint(mut g, mut b, DARK)
+}
+
+test "the map paints in every window, zoomed, and without memories" {
+    let b = mapped()
+    let none = Browser.new([])
+    let _ = press(mut none, "m")
+    none.draw_map([Brain { name: "laptop", note: "this one" }], [], [])
+    settle(mut none.mind)
+    let sizes: Vec<(u64, u64)> = [(1, 1), (40, 18), (76, 18), (104, 18), (300, 90)]
+    for zoom in ["", "++++++++"] {
+        let _ = press(mut b, zoom)
+        for (w, h) in sizes {
+            let g = terminal.new_grid(w, h)
+            paint(mut g, mut b, LIGHT)
+            assert w < 76 || grid_text(g).contains("3 facts, 1 link")
+            paint(mut g, mut none, LIGHT)
+            assert w < 76 || grid_text(g).contains("0 facts, 0 links")
+        }
+    }
+}
+
+test "the computers of the map: the hub first, even when an old one does not say its name" {
+    let known: Vec<Computer> = [Computer { name: "attic", at: 900, hub: true }, Computer { name: "laptop", at: 900, hub: false }, Computer { name: "desk", at: 400, hub: false }]
+    let names: Vec<str> = [b.name.clone() for b in brains_of(known, "laptop", .Some("my-server"), 900, 1000)]
+    assert names == ["attic", "laptop", "desk"]
+    assert brains_of(known, "laptop", .Some("my-server"), 900, 1000)[2].note == "10 min ago"
+    assert brains_of([], "laptop", .Some("my-server"), 0, 1000)[0].name == "my-server"
+    assert brains_of(known, "attic", .None, 0, 1000)[0].note == "hub, this one"
+    assert brains_of([], "laptop", .None, 0, 1000).len() == 1
+}
+
+test "no memory hides behind the computers" {
+    let (room, edge) = ((54.0f32, 16.0f32), (62.0f32, 70.0f32))
+    for (x, y) in [(0.0f32, 1.0f32), (3.0, 0.5), (-20.0, 10.0), (50.0, -2.0), (0.0, 69.0), (-61.0, 30.0)] {
+        let (a, b) = around((x, y), room, edge)
+        assert std.f32.abs(a) >= room.0 * 0.99 || std.f32.abs(b) >= room.1 * 0.99
+        assert std.f32.abs(a) <= edge.0 * 1.01 && std.f32.abs(b) <= edge.1 * 1.01
+    }
+}

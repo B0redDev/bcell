@@ -26,6 +26,8 @@ priv const FOLLOW_UP_SHARED_GLOBAL: f64 = 0.4
 /// ("Clot uses Blood" and "bcell uses Blood" score 0.98), so the caller decides what to forget.
 priv const SIMILAR_COSINE: f64 = 0.86
 priv const MAX_SIMILAR: u64 = 3
+/// Links the map draws from each memory, to the ones closest to it.
+priv const MAX_LINKS: u64 = 2
 
 priv const DAY_NS: i64 = 86_400_000_000_000
 priv const KEPT_BACKUPS: u64 = 7
@@ -46,6 +48,9 @@ priv const SCHEMA: str = """
     CREATE INDEX IF NOT EXISTS change_place ON change(place);
     CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, sent INTEGER NOT NULL, received INTEGER NOT NULL, at INTEGER NOT NULL);
     """
+
+/// The computers that share the memories, for the map of the browser: sync itself does not need them.
+priv const COMPUTER_TABLE: str = "CREATE TABLE IF NOT EXISTS computer (name TEXT PRIMARY KEY, at INTEGER NOT NULL, hub INTEGER NOT NULL)"
 
 /// Most bytes of pinned facts one session gets, its project's and the global ones together: they cost tokens in every
 /// session, and an agent only heeds a few.
@@ -208,6 +213,7 @@ priv fn open_writer(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fail
                 let _ = db.exec("INSERT INTO change (hash, place, at, gone) SELECT hash, id, created_at * 1000000000, 0 FROM memory")?
             }?
         }
+        let _ = store.db.exec(COMPUTER_TABLE)?
     } catch { e => fail db_fault(e) }
     store
 }
@@ -524,6 +530,64 @@ priv fn scan_vectors(mut db: bsqlite.Database, scope: Scope, vec: [f32]) -> Vec<
         if rows.len() < 8192 { break }
     }
     out
+}
+
+/// Pairs of `ids`, by index, where one is among the [[MAX_LINKS]] closest to the other and may be about the same thing.
+pub fn nearest_links(path: str, ids: Vec<i64>) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { Fault } {
+    if ids.is_empty() || !db_exists(path)? { return [] }
+    let index: Map<i64, u64> = Map.with_capacity(ids.len())
+    for i in 0..ids.len() { index.insert(ids[i], i) }
+    let vecs: Vec<Vec<u8>> = [[] for _ in 0..ids.len()]
+    let store = open_store(path, .Shared)?
+    defer close_store(move store)
+    try {
+        let after: i64 = 0
+        loop {
+            let rows = store.db.query_params("SELECT id, vec FROM memory WHERE id > ? ORDER BY id LIMIT 8192", [.Int(after)])?
+            for r in 0..rows.len() {
+                after = int_cell(rows, r, 0)
+                if index.lookup(after) is .Some(i) { vecs[i] = blob_cell(rows, r, 1) }
+            }
+            if rows.len() < 8192 { break }
+        }
+    } catch { e => fail db_fault(e) }
+
+    let near: Vec<Vec<(f32, u64)>> = [[] for _ in 0..ids.len()]
+    for i in 0..ids.len() {
+        // Forgotten by another program meanwhile.
+        if vecs[i].is_empty() { continue }
+        let vec = floats(vecs[i])
+        for j in i + 1..ids.len() {
+            if vecs[j].is_empty() { continue }
+            let value = blob_dot(vec, vecs[j])
+            if value.to_f64() < SIMILAR_COSINE { continue }
+            keep_nearest(mut near[i], value, j)
+            keep_nearest(mut near[j], value, i)
+        }
+    }
+    let links: Vec<(u64, u64)> = []
+    for i in 0..near.len() {
+        for (_, j) in near[i] {
+            let mutual = false
+            for (_, back) in near[j] { if back == i { mutual = true } }
+            if i < j || !mutual { links.push((i, j)) }
+        }
+    }
+    links
+}
+
+priv fn keep_nearest(mut near: Vec<(f32, u64)>, value: f32, other: u64) {
+    near.push((value, other))
+    let at = near.len() - 1
+    while at > 0 && near[at - 1].0 < value {
+        near.swap(at - 1, at)
+        at -= 1
+    }
+    near.truncate(MAX_LINKS)
+}
+
+priv fn floats(blob: [u8]) -> Vec<f32> {
+    [std.f32.from_bits(blob[i * 4].to_u32() | (blob[i * 4 + 1].to_u32() << 8) | (blob[i * 4 + 2].to_u32() << 16) | (blob[i * 4 + 3].to_u32() << 24)) for i in 0..blob.len() / 4]
 }
 
 priv fn blob_dot(a: [f32], blob: [u8]) -> f32 {

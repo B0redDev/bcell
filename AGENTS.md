@@ -42,6 +42,7 @@ BCELL_HOME=$home ./bcell retain "…"
 | `src/secrets.blood` | What gets masked |
 | `src/repeats.blood` | The report of repeated facts |
 | `src/browse.blood` | The terminal browser |
+| `src/map.blood` | Its map: where the dots go, and drawing them |
 | `src/tokenizer.blood`, `src/encoder.blood` | The model, read in place from its files |
 | `src/*_tests.blood` | Unit tests of the file they are named after |
 | `omp/bcell.ts` | The omp extension. It runs `bcell` for everything; only finding the project in use is its own |
