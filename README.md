@@ -19,7 +19,7 @@ bcell is written in [Blood](https://github.com/anomalyco/blood), a young languag
 ## Install
 
 You need Linux on x86-64 with AVX2, or macOS 15 on Apple silicon, with
-[Blood](https://github.com/anomalyco/blood) 0.0.25, Clang 16 or newer, and `curl`.
+[Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16 or newer, and `curl`.
 
 ```sh
 git clone https://github.com/B0redDev/bcell && cd bcell
