@@ -6,22 +6,21 @@ priv const CHUNK_BYTES: u64 = 1200
 priv const MIN_CHUNK_BYTES: u64 = 20
 priv const MAX_TERMS: u64 = 24
 priv const MIN_TERM_BYTES: u64 = 3
-/// Candidates each ranking contributes to the fusion.
-priv const CANDIDATES: u64 = 50
-priv const RANK_OFFSET: f64 = 60.0
-/// Cosine under which a passage is unrelated; e5 scores even unrelated texts up to about 0.83.
-pub const MIN_COSINE: f64 = 0.84
-/// Around the threshold a cosine alone is no proof: a turn must be this much over it, or share words with the query,
-/// and a fact down to this much under it may take a place that is left.
-priv const UNSURE: f64 = 0.018
-/// Part of the query's words a row must share, each weighted by how rare it is.
-priv const MIN_SHARED: f64 = 0.4
-
-/// The same in the middle of a session, for a fact of the open project: there, being close is almost enough.
-priv const MIN_SHARED_FOLLOW_UP: f64 = 0.1
-
+/// Score from which a fact is related; e5 gives even unrelated texts a cosine up to about 0.83. The margins below were
+/// chosen with it on 152 questions about real memories, and checked on 68 others.
+pub const MIN_COSINE: f64 = 0.845
+/// What sharing every word with the query adds to the cosine; sharing some adds that part of it.
+priv const SHARED_BONUS: f64 = 0.07
+/// Turns are many and touch every topic, so they must score this much more.
+priv const TURN_MARGIN: f64 = 0.03
 priv const OPEN_PROJECT_MARGIN: f64 = 0.04
 priv const NAMED_PROJECT_MARGIN: f64 = 0.02
+
+/// In the middle of a session a fact may be this much farther, because there it must share words too: a part of the
+/// query's, each weighted by how rare it is, larger for a global fact than for one of the open project.
+priv const FOLLOW_UP_MARGIN: f64 = 0.005
+priv const FOLLOW_UP_SHARED: f64 = 0.1
+priv const FOLLOW_UP_SHARED_GLOBAL: f64 = 0.4
 
 /// Cosine from which two facts may be about the same thing. It cannot tell an update from a sibling
 /// ("Clot uses Blood" and "bcell uses Blood" score 0.98), so the caller decides what to forget.
@@ -368,31 +367,25 @@ priv fn rank(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit> needs 
     let store = open_store(path, .Shared)?
     defer close_store(move store)
     try {
-        let rows = scan_vectors(mut store.db, scope, vec)?
-        let cosines: Map<i64, Scored> = Map.with_capacity(rows.len())
-        for r in rows { cosines.insert(r.id, r) }
-
-        let lexical: Vec<Scored> = []
         let terms = query_terms(query)
-        lexical_scores(mut store.db, terms)?.for_each { id, found =>
-            if cosines.lookup(id) is .Some(r) {
-                // A few words shared out of many say little: "ricetta della torta" and a crafting recipe.
-                let related = found.terms >= 2 && found.share >= MIN_SHARED && r.value >= scope.min_cosine - UNSURE
-                if related || found.terms == terms.len() { lexical.push(Scored { value: found.bm25, ..r }) }
-            }
-        }
+        let shared = lexical_scores(mut store.db, terms)?
         let margins = fact_margins(mut store.db, scope, query)?
-        rows.retain { r => r.value >= scope.min_cosine - UNSURE || margins.contains(r.id) }
-        let sure = [r for r in rows if r.value >= (if r.fact { scope.min_cosine - (margins.lookup(r.id) ?? 0.0) } else { scope.min_cosine + UNSURE })]
+        let cosines: Map<i64, f64> = Map.new()
+        let facts: Vec<Scored> = []
+        let turns: Vec<Scored> = []
+        for r in scan_vectors(mut store.db, scope, vec)? {
+            let found = shared.lookup(r.id) ?? Lexical { terms: 0, share: 0.0 }
+            let value = r.value + SHARED_BONUS * found.share + (margins.lookup(r.id) ?? 0.0)
+            let all_words = found.terms > 0 && found.terms == terms.len()
+            if !all_words && value < (if r.fact { scope.min_cosine } else { scope.min_cosine + TURN_MARGIN }) { continue }
+            cosines.insert(r.id, r.value)
+            if r.fact { facts.push(Scored { value, ..r }) } else { turns.push(Scored { value, ..r }) }
+        }
+        sort_best(mut facts)
+        sort_best(mut turns)
         let hits: Vec<Hit> = []
-        // Ranked apart: a busy project has more turns than candidates, and they would push its facts out.
-        let facts = fuse([[r for r in lexical if r.fact], [r for r in sure if r.fact]])
-        let turns = fuse([[r for r in lexical if !r.fact], [r for r in sure if !r.fact]])
-        let unsure = [r for r in rows if r.fact && r.value >= scope.min_cosine - UNSURE && !facts.any { f => f.id == r.id }]
-        sort_best(mut unsure)
-        for best in facts_first(facts, turns, unsure, scope.limit) {
-            let .Some(dense) = cosines.get_view(best.id) else { continue }
-            if load_hit(mut store.db, best.id, best.value, dense.value)? is .Some(hit) { hits.push(hit) }
+        for best in facts_first(facts, turns, scope.limit) {
+            if load_hit(mut store.db, best.id, best.value, cosines.lookup(best.id) ?? 0.0)? is .Some(hit) { hits.push(hit) }
         }
         hits
     } catch { e => fail db_fault(e) }
@@ -410,7 +403,7 @@ priv fn clear_facts(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit>
     defer close_store(move store)
     try {
         let rows = scan_vectors(mut store.db, scope, vec)?
-        rows.retain { r => r.fact && r.value >= scope.min_cosine }
+        rows.retain { r => r.fact && r.value >= scope.min_cosine - FOLLOW_UP_MARGIN }
         sort_best(mut rows)
         let hits: Vec<Hit> = []
         let shared = lexical_scores(mut store.db, query_terms(query))?
@@ -419,7 +412,7 @@ priv fn clear_facts(path: str, scope: Scope, query: str, vec: [f32]) -> Vec<Hit>
             let .Some(found) = shared.lookup(r.id) else { continue }
             let .Some(hit) = load_hit(mut store.db, r.id, r.value, r.value)? else { continue }
             let open = !scope.all && !hit.project.is_empty()
-            let enough = if open { found.share >= MIN_SHARED_FOLLOW_UP } else { found.terms >= 2 && found.share >= MIN_SHARED }
+            let enough = if open { found.share >= FOLLOW_UP_SHARED } else { found.terms >= 2 && found.share >= FOLLOW_UP_SHARED_GLOBAL }
             if enough && hit.kind == "fact" { hits.push(hit) }
         }
         hits
@@ -459,16 +452,12 @@ priv fn names_project(query: str, project: str) -> bool {
 @inline
 priv fn is_name_byte(b: u8) -> bool { b == '-' || is_term_byte(b) }
 
-/// At most `limit` rows, led by facts that take at most half of them while there are turns to show. `unsure` facts
-/// close the list, in what the others leave of that half.
-priv fn facts_first(facts: [Scored], turns: [Scored], unsure: [Scored], limit: u64) -> Vec<Scored> {
-    let half = (limit + 1) / 2
+/// At most `limit` rows, led by facts that take at most half of them while there are turns to show.
+priv fn facts_first(facts: [Scored], turns: [Scored], limit: u64) -> Vec<Scored> {
     let spare = limit - std.num.min(limit, turns.len())
-    let led = std.num.min(facts.len(), std.num.max(half, spare))
-    let last = std.num.min(unsure.len(), half - std.num.min(half, led))
+    let led = std.num.min(facts.len(), std.num.max((limit + 1) / 2, spare))
     let out: Vec<Scored> = [r for r in facts[..led]]
-    for r in turns[..std.num.min(turns.len(), limit - led - last)] { out.push(r) }
-    for r in unsure[..last] { out.push(r) }
+    for r in turns[..std.num.min(turns.len(), limit - led)] { out.push(r) }
     out
 }
 
@@ -552,8 +541,6 @@ priv struct Lexical {
     terms: u64
     /// Part of the query's words the row holds, from 0 to 1; a rare word weighs more.
     share: f64
-    /// Summed, higher is better.
-    bm25: f64
 }
 
 /// Every row holding at least one of `terms`.
@@ -562,36 +549,18 @@ priv fn lexical_scores(mut db: bsqlite.Database, terms: [str]) -> Map<i64, Lexic
     let count = int_cell(db.query("SELECT count(*) FROM memory")?, 0, 0).to_f64()
     let total = 0.0
     for term in terms {
-        let rows = db.query_params("SELECT rowid, bm25(mem_fts) FROM mem_fts WHERE mem_fts MATCH ?", [bsqlite.OwnedVal.text("\"$term\"")])?
+        let rows = db.query_params("SELECT rowid FROM mem_fts WHERE mem_fts MATCH ?", [bsqlite.OwnedVal.text("\"$term\"")])?
         let weight = std.f64.ln((count + 1.0) / (rows.len().to_f64() + 0.5))
         total += weight
         for r in 0..rows.len() {
             let id = int_cell(rows, r, 0)
-            let .Some(cell) = rows.cell(r, 1) else { continue }
-            let before = out.lookup(id) ?? Lexical { terms: 0, share: 0.0, bm25: 0.0 }
-            out.insert(id, Lexical { terms: before.terms + 1, share: before.share + weight, bm25: before.bm25 - (cell.as_f64() ?? 0.0) })
+            let before = out.lookup(id) ?? Lexical { terms: 0, share: 0.0 }
+            out.insert(id, Lexical { terms: before.terms + 1, share: before.share + weight })
         }
     }
     let shares: Map<i64, Lexical> = Map.with_capacity(out.len())
     out.for_each { id, found => shares.insert(id, Lexical { share: found.share / total, ..found }) }
     shares
-}
-
-/// Reciprocal rank fusion of `lists`; `value` of the result is the fused score.
-priv fn fuse(move lists: Vec<Vec<Scored>>) -> Vec<Scored> {
-    let fused: Map<i64, Scored> = Map.new()
-    for list in mut lists {
-        sort_best(mut list)
-        list.truncate(CANDIDATES)
-        for i in 0..list.len() {
-            let r = list[i]
-            let before = if fused.get_view(r.id) is .Some(f) { f.value } else { 0.0 }
-            fused.insert(r.id, Scored { value: before + 1.0 / (RANK_OFFSET + (i + 1).to_f64()), ..r })
-        }
-    }
-    let out = fused.values()
-    sort_best(mut out)
-    out
 }
 
 /// Highest value first, ties to the newer row.

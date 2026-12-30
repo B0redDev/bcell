@@ -191,33 +191,32 @@ what was deleted since then is deleted again at the next sync.
 | Variable | Default | What it sets |
 |---|---|---|
 | `BCELL_HOME` | `~/.local/share/bcell` | The folder |
-| `BCELL_MIN_COSINE` | `0.84` | How similar a memory must be to count as related; see [below](#how-it-searches) |
+| `BCELL_MIN_COSINE` | `0.845` | The score from which a fact counts as related; see [below](#how-it-searches) |
 
 ## How it searches
 
-A search ranks memories twice, by shared words (BM25) and by meaning (the
-[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model), and merges the two rankings. Facts
-and conversations are ranked apart, so that many conversations don't push a fact out.
+Every memory gets a score: how close it is in meaning (the cosine of the
+[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) model), plus up to 0.07 for the words it
+shares with the query, where rare words count more. A fact gets 0.04 more in the project at hand, or 0.02 if the query
+names its project.
 
-A memory must also pass a threshold, or an unrelated prompt would always bring something. By similarity (cosine), it is:
+The best scores win, if they pass a threshold; without one, an unrelated prompt would always bring something:
 
 | Memory | Passes from |
 |---|---|
-| Fact of the project at hand | 0.80 |
-| Fact of a project the query names | 0.82 |
-| Any other fact | 0.84; from 0.822 it comes last, if there is room |
-| Conversation | 0.858 |
-| Any memory that shares at least two words with the query, and 40% of them | 0.822 |
-| Any memory with all the words of the query | any |
-| Fact, for a later prompt of a session | 0.84, and it must share words too: 10% of them, or for a global fact two and 40% |
+| Fact | 0.845 |
+| Conversation | 0.875 |
+| Any memory with all the words of the query | any score |
 
-Rare words weigh more in those percentages.
+Facts and conversations are ranked apart, so that many conversations don't push a fact out. A later prompt of a session
+is stricter: it gets a fact only from a cosine of 0.84 and with words in common, 10% of the query's in the project at
+hand, 40% and at least two if the fact is global.
 
 ### Limits
 
 - **Languages.** Questions and memories in the same language work best. Across languages the right memory ranks first, but
-  may stay under the threshold: in a small test, English questions found every Italian fact, and Italian questions half
-  of the English ones.
+  may stay under the threshold: in a small test inside a project, English questions found 7 Italian facts of 8, and
+  Italian questions 4 English ones of 8. Outside the project they found 3 and none.
 - **Long passages.** A text is split into passages of up to 1200 bytes, and the model reads the first 512 tokens of each.
   The tail of dense code can pass that, and then counts only for word search.
 - **Size.** Every search compares the query with all the memories in scope, which stays fast up to about 200,000
