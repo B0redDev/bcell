@@ -170,8 +170,8 @@ priv fn trace(mut dots: Vec<u8>, mut inks: Vec<u32>, w: u64, h: u64, from: (f32,
 }
 
 /// Paints the map in `area`; `lit` are the memories the list would show, `open` the chosen one, both by index in
-/// `places`.
-priv fn paint_mind(mut g: terminal.Grid, area: ui.tokens.Area, mut m: Mind, memories: Vec<Hit>, lit: Vec<bool>, open: Option<u64>, c: Colors, go: u32) {
+/// `places`. No label goes on `total`, where the count is written.
+priv fn paint_mind(mut g: terminal.Grid, area: ui.tokens.Area, mut m: Mind, memories: Vec<Hit>, lit: Vec<bool>, open: Option<u64>, total: ui.tokens.Area, c: Colors, go: u32) {
     let (w, h) = (area.w.to_u64(), area.h.to_u64())
     let first = m.projects.len()
     let (wide, tall) = (1.0f32, 1.0f32)
@@ -230,8 +230,12 @@ priv fn paint_mind(mut g: terminal.Grid, area: ui.tokens.Area, mut m: Mind, memo
         }
     }
 
-    let taken: Vec<ui.tokens.Area> = []
+    let taken: Vec<ui.tokens.Area> = [total]
     paint_brains(mut g, area, m.brains, middle, mut taken, c, go)
+    if open is .Some(i) {
+        let (x, y) = m.at[first + i]
+        if x >= 0.0 && y >= 0.0 { taken.push(terminal.rect(area.x.to_u64() + (x / 2.0).to_u64(), area.y.to_u64() + (y / 4.0).to_u64(), 1, 1)) }
+    }
     let of = if open is .Some(i) { m.owners[i] } else { first }
     // The chosen memory's project first, then the larger ones: a label with no room is left out.
     if of < first { paint_label(mut g, area, m.at[of], m.projects[of], mut taken, bold(c.surface, name_color(m.projects[of]))) }
@@ -306,6 +310,7 @@ priv fn paint_brain(mut g: terminal.Grid, area: ui.tokens.Area, x: i64, y: i64, 
 
 priv fn put_signed(mut g: terminal.Grid, x: i64, y: i64, s: str, style: terminal.Style) { let _ = terminal.put_str_signed(mut g, x, y, s, style) }
 
+/// Writes `name` over its place, or beside it, or a row away: where nothing `taken` is.
 priv fn paint_label(mut g: terminal.Grid, area: ui.tokens.Area, at: (f32, f32), name: str, mut taken: Vec<ui.tokens.Area>, style: terminal.Style) {
     if at.0 < 0.0 || at.1 < 0.0 { return }
     let text = " ${terminal.sanitize(name)} "
@@ -313,11 +318,18 @@ priv fn paint_label(mut g: terminal.Grid, area: ui.tokens.Area, at: (f32, f32), 
     let (w, h) = (area.w.to_u64(), area.h.to_u64())
     let (col, row) = ((at.0 / 2.0).to_u64(), (at.1 / 4.0).to_u64())
     if width > w || col >= w || row >= h { return }
-    let x = area.x.to_u64() + std.num.min(col - std.num.min(col, width / 2), w - width)
-    let box = terminal.rect(x, area.y.to_u64() + row, width, 1)
-    for other in taken { if overlap(box, other) { return } }
-    let _ = terminal.put_str(mut g, x, area.y.to_u64() + row, text, style)
-    taken.push(box)
+    for line in [row, row - std.num.min(row, 1), std.num.min(row + 1, h - 1)] {
+        for start in [col - std.num.min(col, width / 2), col + 1 - std.num.min(col + 1, width), col] {
+            let (x, y) = (area.x.to_u64() + std.num.min(start, w - width), area.y.to_u64() + line)
+            let box = terminal.rect(x, y, width, 1)
+            let free = true
+            for other in taken { if overlap(box, other) { free = false } }
+            if !free { continue }
+            let _ = terminal.put_str(mut g, x, y, text, style)
+            taken.push(box)
+            return
+        }
+    }
 }
 
 priv fn overlap(a: ui.tokens.Area, b: ui.tokens.Area) -> bool {

@@ -191,6 +191,44 @@ test "the map paints in every window, zoomed, and without memories" {
     }
 }
 
+test "a label moves aside for a computer, and is left out only when nothing is free" {
+    let g = terminal.new_grid(40, 9)
+    let area = terminal.rect(0, 0, 40, 9)
+    // The place is at column 14, row 4; the computer covers what is right of it.
+    let taken: Vec<ui.tokens.Area> = [terminal.rect(18, 1, 20, 6)]
+    paint_label(mut g, area, (28.0, 16.0), "multiplayer", mut taken, pen(DARK.ink, DARK.surface))
+    assert grid_text(g).split("\n")[4].starts_with("   multiplayer ")
+    taken.push(terminal.rect(0, 3, 40, 3))
+    paint_label(mut g, area, (28.0, 16.0), "zephyr", mut taken, pen(DARK.ink, DARK.surface))
+    assert !grid_text(g).contains("zephyr")
+}
+
+test "labels of the map leave the count and the chosen memory whole" {
+    let b = Browser.new([memory(i.to_i64() + 1, "project-$i", "fact", "Fact $i.") for i in 0..40])
+    let _ = press(mut b, "m")
+    let places = b.mapped_places()
+    b.draw_map([Brain { name: "attic", note: "hub" }], move places, [])
+    for _ in 0..STEPS { settle(mut b.mind) }
+    for (w, h) in [(80u64, 24u64), (170, 48)] {
+        for i in 0..40 {
+            b.cursor = i
+            let g = terminal.new_grid(w, h)
+            paint(mut g, mut b, DARK)
+            for line in grid_text(g).split("\n") {
+                let parts = line.split("40 facts, 0 links")
+                // A label has a space on both sides, so a letter next to the count or to the point is a cut one.
+                if parts.len() > 1 { for c in parts[1].chars() { assert c <= ' ' || c > '~'; break } }
+                let last = std.text.Char(' ')
+                for c in line.chars() {
+                    assert last != '◉' || c <= ' ' || c > '~'
+                    assert c != '◉' || last <= ' ' || last > '~'
+                    last = c
+                }
+            }
+        }
+    }
+}
+
 test "the computers of the map: the hub first, even when an old one does not say its name" {
     let known: Vec<Computer> = [Computer { name: "attic", at: 900, hub: true }, Computer { name: "laptop", at: 900, hub: false }, Computer { name: "desk", at: 400, hub: false }]
     let names: Vec<str> = [b.name.clone() for b in brains_of(known, "laptop", .Some("my-server"), 900, 1000)]

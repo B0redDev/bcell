@@ -413,11 +413,13 @@ priv fn paint(mut g: terminal.Grid, mut b: Browser, c: Colors) {
 priv fn paint_map(mut g: terminal.Grid, area: ui.tokens.Area, mut b: Browser, c: Colors, go: u32) {
     if b.stale { return }
     let (lit, open) = b.map_marks()
-    paint_mind(mut g, area, mut b.mind, b.memories, lit, open, c, go)
     let count = b.mind.places.len()
     let of = if b.facts_only { plural(count, "fact", "facts") } else { plural(count, "memory", "memories") }
     let newest = if count == MAPPED { "the newest " } else { "" }
-    let _ = terminal.put_str_clipped(mut g, area.x.to_u64() + 1, area.y.to_u64() + area.h.to_u64() - 1, area.w.to_u64() - 2, "$newest$of, ${plural(b.mind.links.len(), "link", "links")}", pen(c.muted, c.surface))
+    let total = "$newest$of, ${plural(b.mind.links.len(), "link", "links")}"
+    let (x, y) = (area.x.to_u64() + 1, area.y.to_u64() + area.h.to_u64() - 1)
+    paint_mind(mut g, area, mut b.mind, b.memories, lit, open, terminal.rect(x, y, total.str_width(), 1), c, go)
+    let _ = terminal.put_str_clipped(mut g, x, y, area.w.to_u64() - 2, total, pen(c.muted, c.surface))
 }
 
 priv fn paint_header(mut g: terminal.Grid, b: Browser, c: Colors, go: u32) {
